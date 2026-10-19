@@ -1,6 +1,6 @@
 # sparkwebgpu
 
-A fork of [Spark](https://github.com/sparkjsdev/spark) with a WebGPU backend: the GPU code is written in [Slang](https://shader-slang.org) and compiled offline to WGSL (`slang/`, `tools/slang-build`, generated WGSL in `src/webgpu/generated/`), with GPU sort, LoD and paging on storage buffers, a generic per-gaussian attribute schema, a WGSL backend for dyno, post effects from [aofx](https://github.com/jesusluque/aopenfx) and athenea's relighting (`.athc`). WebGL2 stays the default; `new SparkRenderer({ backend: "webgpu" })` turns WebGPU on. See `docs/docs/webgpu*.md`.
+An unofficial fork of World Labs' [Spark](https://github.com/sparkjsdev/spark) with a WebGPU backend: the GPU code is written in [Slang](https://shader-slang.org) and compiled offline to WGSL (`slang/`, `tools/slang-build`, generated WGSL in `src/webgpu/generated/`), with GPU sort, LoD and paging on storage buffers, a generic per-gaussian attribute schema, a WGSL backend for dyno, post effects from [aofx](https://github.com/jesusluque/aopenfx) and athenea's relighting (`.athc`). WebGL2 stays the default; `new SparkRenderer({ backend: "webgpu" })` turns WebGPU on. See `docs/docs/webgpu*.md`.
 
 aofx is a git submodule (`aopenfx/`): `npm run build:slang` builds its effect kernels from it (`slang/fx/aofx.json`), so clone with `git clone --recursive` (or `git submodule update --init`) to rebuild the shaders. `npm run build` alone uses the committed WGSL.
 
@@ -10,8 +10,6 @@ Same license as Spark: MIT (`LICENSE`).
 
 <p align="center">
 
-  ![Spark logo](https://github.com/user-attachments/assets/5287631a-083c-4c86-80f6-4dca24aa263f#gh-light-mode-only)
-  ![Spark logo](https://github.com/user-attachments/assets/91e8d74b-84a5-4073-bd72-d7228f948dc6#gh-dark-mode-only)
 
   <h3 align="center">An advanced 3D Gaussian Splatting renderer for THREE.js</h3>
   <div align="center">

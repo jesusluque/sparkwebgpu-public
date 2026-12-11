@@ -1,42 +1,55 @@
 # sparkwebgpu
 
-An unofficial fork of World Labs' [Spark](https://github.com/sparkjsdev/spark) with a WebGPU backend: the GPU code is written in [Slang](https://shader-slang.org) and compiled offline to WGSL (`slang/`, `tools/slang-build`, generated WGSL in `src/webgpu/generated/`), with GPU sort, LoD and paging on storage buffers, a generic per-gaussian attribute schema, a WGSL backend for dyno, post effects from [aofx](https://github.com/jesusluque/aopenfx) and athenea's relighting (`.athc`). WebGL2 stays the default; `new SparkRenderer({ backend: "webgpu" })` turns WebGPU on. See `docs/docs/webgpu*.md`.
+**sparkwebgpu** is an unofficial fork of World Labs' [Spark](https://github.com/sparkjsdev/spark), the 3D Gaussian splatting renderer for three.js, with a WebGPU backend added. It is not affiliated with or endorsed by World Labs; for the original project, its documentation and its npm package (`@sparkjsdev/spark`), go to [sparkjs.dev](https://sparkjs.dev/).
+
+The GPU code of the fork is written in [Slang](https://shader-slang.org) and compiled offline to WGSL (`slang/`, `tools/slang-build`, generated WGSL in `src/webgpu/generated/`). WebGL2 stays the default and behaves as in Spark; `new SparkRenderer({ backend: "webgpu" })`, or handing it three's `WebGPURenderer`, turns WebGPU on.
 
 aofx is a git submodule (`aopenfx/`): `npm run build:slang` builds its effect kernels from it (`slang/fx/aofx.json`), so clone with `git clone --recursive` (or `git submodule update --init`) to rebuild the shaders. `npm run build` alone uses the committed WGSL.
 
-Same license as Spark: MIT (`LICENSE`).
+- Version: **2.4.0-webgpu.1** (Spark 2.4.0 plus its `main` up to 9e7ecaff, 8 Dec 2026)
+- Demos: [sparkwebgpu.lucab.co.uk](https://sparkwebgpu.lucab.co.uk)
+- License: MIT, the same as Spark (`LICENSE`)
 
----
+## What's new in 2.4.0-webgpu.1
 
-<p align="center">
+From Spark (upstream 2.4.0 and the commits after it):
 
+- SPZ v4 files (zstd), SOG v3 and chunked SOG decoding
+- `PagedSplatsFetcher`: paged splats read through a `FetchSource` (a file in memory, a URL or your own)
+- RAD and SPZ compression on `flate2`: faster to write and to read
+- A worker that traps in WASM is replaced instead of hanging the queue
+- Renderer, LoD and dispose fixes: no needless re-sorts while LoD levels change or splats move, splat size from the viewport being drawn, the LoD pixel limit from the camera's projection, the LoD raycast's packed encoding, empty boxes of LoD-only meshes
+- The 2D covariance's eigenvectors without cancellation (long thin splats keep their footprint); ported to the WebGPU draw and to the compact path
 
-  <h3 align="center">An advanced 3D Gaussian Splatting renderer for THREE.js</h3>
-  <div align="center">
+In the WebGPU backend:
 
-  [Features](#features) -
-  [Getting Started](#getting-started) -
-  <a href="https://sparkjs.dev/">Documentation</a> -
-  <a href="https://sparkjs.dev/">FAQ</a>
-  </div>
-  </p>
+- **Compact relit path**: relighting inside the draw from a clustered-PCA transfer (about 42 B per resident Gaussian), paged by error bands and streamed with HTTP Range requests; back-face and occlusion culling in the traversal, a still-camera fine frame, per-pixel sharp lobes from a filterable environment atlas. It is what streams a whole car baked at 5120 to a phone
+- **Skinning in the compact path**: 16 B of skin per node (4 joints, weights and weight gradients), zonal transfer, bounds widened over every pose of the clips
+- **LoD cut as pure Rust** (`spark_lib::lod_cut`, `compact_pool`) with an optional C ABI (`rust/spark-lodcut-capi`, `libspark_lodcut.a` + `spark_lodcut.h`), and a traversal that runs the pieces of an asset in parallel with the same cut, bit for bit
+- **Compute-only build of the compact shaders** (`COMPACT_COMPUTE_ONLY`, `npm run check:slang:compute`) for hosts with their own rasteriser, with `kCompactThroughOut` (the sky seen through glass handed out per splat, for screen-space refraction) and `kCompactDomeTurn` (the dome prepared once; its turn and intensity are uniforms)
+- **`.athv` player** (`examples/webgpu/athv-player.js`, `athv-live.html`): athenea's Gaussian video streams (HEVC all-intra with the data in the planes) decoded with WebCodecs and a WGSL kernel into the renderer. Luma and YCoCg chroma layouts, SH up to degree 1, a lossless geometry layer with keyframes and residuals, motion prediction up to order 3, geometry in the video, volumes, relightable streams, adaptive position bits per block, an HDR dome sent in band, temporal smoothing with a stable order, and an adaptive-bitrate ladder with manual steps. Streams it cannot decode are refused with a message
+- **Local streaming server** (`tools/srt-live/`): WebSocket over HTTPS on the LAN with a clock, whole-frame drops for slow clients and per-client renditions; a VOD segmenter; probe pages for WebGPU, HEVC decode limits and bit exactness
+- **`kernel: "athenea"`** draw option: the alpha and cut-off of athenea's rasteriser, for comparing against its renders
+- **TAA** as an aofx effect (`org.aopenfx.taa`) with per-splat motion vectors, also for skinned splats; experimental and off by default
+- **Prefetch** of LoD pages along the camera's motion
+- **Loading effect** in the compact path: nodes still waiting for their pages are drawn pixelated and tinted, and fade as the pages land
+- `floor_shadow --up y` for contact-shadow catchers baked in a Y-up stage; refraction of solid glass in the compact path; the IOR carried in the compact files
 
-   <div align="center">
-
-  [![License](https://img.shields.io/badge/license-MIT-%23d43e4c)](https://github.com/sparkjsdev/spark/blob/main/LICENSE)
-  [![npm version](https://img.shields.io/npm/v/@sparkjsdev/spark?color=d43e4c)](https://www.npmjs.com/package/@sparkjsdev/spark)
-
-  </div>
-
-<p>
-  <a href="https://sparkjs.dev" target="_blank">
-    <picture>
-    </picture>
-  </a>
-
-Built by [World Labs](https://www.worldlabs.ai).
+Earlier work is in [CHANGELOG.md](CHANGELOG.md) and in `docs/docs/webgpu*.md`.
 
 ## Features
+
+The fork adds, on WebGPU:
+
+- Generate, sort and draw as compute and render pipelines: a GPU radix sort in the same frame, drawn with an indirect count
+- LoD and paged `.rad` streaming on storage buffers; an optional tile rasteriser in compute
+- A generic per-Gaussian attribute schema, read in Slang, carried through LoD building and paging ([docs](docs/docs/webgpu-attributes.md))
+- A WGSL backend for dyno, and automatic GLSL to WGSL translation of user dynos
+- Post effects from [aofx](https://github.com/jesusluque/aopenfx) ([docs](docs/docs/webgpu-fx.md))
+- athenea's relighting: `.athc` clouds with transfer, dome relighting, glass, skinning and light groups ([docs](docs/docs/webgpu-athenea-relight.md))
+- Exact surfels per splat, splats that keep their mass below a pixel, progressive accumulation for a still view
+
+And everything Spark does:
 
 - Integrates with THREE.js rendering pipeline to fuse splat and mesh-based objects
 - Portable: Works across almost all devices, targeting 98%+ WebGL2 support
@@ -48,75 +61,29 @@ Built by [World Labs](https://www.worldlabs.ai).
 - Real-time splat color editing, displacement, and skeletal animation
 - Shader graph system to dynamically create/edit splats on the GPU
 
-Check out all the [examples](https://sparkjs.dev/examples/)
+Spark's own examples are at [sparkjs.dev/examples](https://sparkjs.dev/examples/); their WebGPU ports are in `examples/webgpu/`.
 
 ## Getting Started
 
-### Copy Code
-
-Copy the following code into an `index.html` file.
-
-
-```html
-<style> body {margin: 0;} </style>
-<script type="importmap">
-  {
-    "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
-      "@sparkjsdev/spark": "https://sparkjs.dev/releases/spark/2.3.1/spark.module.js"
-    }
-  }
-</script>
-<script type="module">
-  import * as THREE from "three";
-  import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 1000);
-  const renderer = new THREE.WebGLRenderer();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  document.body.appendChild(renderer.domElement)
-
-  const spark = new SparkRenderer({ renderer });
-  scene.add(spark);
-
-  const splatURL = "https://sparkjs.dev/assets/splats/butterfly.spz";
-  const butterfly = new SplatMesh({ url: splatURL });
-  butterfly.quaternion.set(1, 0, 0, 0);
-  butterfly.position.set(0, 0, -3);
-  scene.add(butterfly);
-
-  renderer.setAnimationLoop(function animate(time) {
-    renderer.render(scene, camera);
-    butterfly.rotation.y += 0.01;
-  });
-</script>
-```
-
-### CDN
-
-```html
-<script type="importmap">
-  {
-    "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
-      "@sparkjsdev/spark": "https://sparkjs.dev/releases/spark/2.3.1/spark.module.js"
-     }
-  }
-</script>
-```
-
-### NPM
+sparkwebgpu is not on npm. Install the built package from a release, or build it from source (below):
 
 ```shell
-npm install @sparkjsdev/spark
+npm install https://github.com/jesusluque/sparkwebgpu-public/releases/download/v2.4.0-webgpu.1/sparkwebgpu-2.4.0-webgpu.1.tgz
 ```
 
-### WebGPU
+```js
+import * as THREE from "three/webgpu";
+import { SparkRenderer, SplatMesh } from "sparkwebgpu";
 
-Spark also draws with WebGPU when the `renderer` given to `SparkRenderer` is three.js's `WebGPURenderer` (`import * as THREE from "three/webgpu"`). WebGL2 stays the default and WebGL apps don't download the WebGPU backend: it is a separate file, `spark.webgpu.module.js`, which `SparkRenderer` loads on demand. The WebGPU-only API (`WgpuSplatRenderer`, `WgpuLod`, `fx`, `SplatAttributes`, ...) is imported from `@sparkjsdev/spark/webgpu`.
+const renderer = new THREE.WebGPURenderer();
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+scene.add(new SplatMesh({ url: "https://sparkjs.dev/assets/splats/butterfly.spz" }));
+```
+
+With three's `WebGLRenderer` it runs as Spark does. WebGL apps don't download the WebGPU backend: it is a separate file, `spark.webgpu.module.js`, which `SparkRenderer` loads on demand. The WebGPU-only API (`WgpuSplatRenderer`, `WgpuLod`, `fx`, `SplatAttributes`, ...) is imported from `sparkwebgpu/webgpu`.
+
+The examples and tests in this repository still import the library as `@sparkjsdev/spark`, through an import map or an alias, so that code written for Spark runs unchanged.
 
 See the [WebGPU backend docs](docs/docs/webgpu.md) and the migration guide with the ported examples, [examples/webgpu/README.md](examples/webgpu/README.md).
 
@@ -124,20 +91,20 @@ See the [WebGPU backend docs](docs/docs/webgpu.md) and the migration guide with 
 
 Install [Rust](https://www.rust-lang.org/tools/install) if it's not already installed in your machine.
 
-Next, build Spark by running:
+Next, build the library by running:
 ```
 npm install
 npm run build:wasm
 npm run build
 ```
-This will first build the Rust Wasm component (`npm run build:wasm`), then Spark itself (`npm run build`).
+This will first build the Rust Wasm component (`npm run build:wasm`), then the library itself (`npm run build`).
 
 The examples fetch assets from a remote URL. This step is optional, but offline development and faster loading times are possible if you download and cache the assets files locally with the following command:
 ```
 npm run assets:download
 ```
 
-Once you've built Spark and optionally downloaded the assets, you can now run the examples:
+Once you've built it and optionally downloaded the assets, you can now run the examples:
 ```
 npm start
 ```

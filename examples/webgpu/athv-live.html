@@ -1,0 +1,1295 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>athv live</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%237fb2ff'/%3E%3C/svg%3E">
+  <style>
+    body { margin: 0; background: #000; color: #ccc; font: 12px system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; touch-action: none; }
+    #steps { position: absolute; right: 12px; bottom: 24px; display: none; gap: 10px; }
+    #steps button { font: 600 22px system-ui, sans-serif; width: 56px; height: 56px; border-radius: 28px;
+      border: 1px solid #fff4; background: #000a; color: #fff; touch-action: manipulation; }
+    #steps button.on { background: #2a6; }
+    /* Ladder mode: one button a rendition and Auto, in a bar under the picture. */
+    #bar { position: fixed; left: 0; right: 0; bottom: 0; display: none; flex-direction: column; gap: 6px;
+      padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); background: #000; }
+    #rungs, #envs { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
+    /* The background's row, above the ladder's: smaller, a different shape. */
+    #envs { gap: 4px; }
+    #envs button { font: 500 13px system-ui, sans-serif; height: 36px; padding: 0 7px; border-radius: 8px;
+      border: 2px solid #fff3; background: #1a1a1e; color: #ccc; touch-action: manipulation; }
+    #envs button.on { border-color: #e0b060; color: #fff; }
+    #envs button.loading { opacity: 0.6; }
+    #credit { font: 11px system-ui, sans-serif; color: #888; text-align: center; min-height: 13px; }
+    #credit a { color: #aaa; }
+    #rungs button { font: 600 15px system-ui, sans-serif; min-width: 52px; height: 44px; padding: 0 8px; border-radius: 22px;
+      border: 2px solid #fff3; background: #1a1a1e; color: #ddd; touch-action: manipulation; }
+    #rungs button.playing { background: #2a4f88; color: #fff; }
+    #rungs button.chosen { border-color: #7fb2ff; }
+    #rungs button.auto.on { background: #2a6; border-color: #2a6; color: #fff; }
+    #rungs button.failed { text-decoration: line-through; opacity: 0.55; }
+    /* No wider than the screen: a wider stats panel widened a phone's layout
+       viewport past the screen and pushed the bar out of sight. */
+    html, body { max-width: 100vw; }
+    /* The overlays never stand in the way: the stats panel, the decoded
+       textures and the errors each cycle on a tap -- hidden behind a small
+       tab at the edge, small, large, hidden again -- and are remembered per
+       viewer. Only the panel or its tab takes the tap; the rest of the
+       picture keeps the orbit and zoom. */
+    #info { position: absolute; top: calc(8px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left));
+      max-width: calc(100vw - 16px); box-sizing: border-box; overflow: hidden; white-space: pre-wrap; background: #0008;
+      padding: 4px 6px; border-radius: 4px; cursor: pointer; z-index: 2; -webkit-tap-highlight-color: transparent; }
+    /* Small: its first three lines, clear of the errors' pill. */
+    #info.small { font-size: 10px; line-height: 1.25; max-width: min(calc(100vw - 130px), 440px);
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
+    #info.large { font-size: 12px; }
+    @media (max-width: 600px) { #info.large { font-size: 10px; } #info.small { font-size: 9px; } }
+    #info.tab, #tex.tab { display: none !important; }
+    .tab-btn { position: fixed; z-index: 2; display: none; min-width: 32px; height: 32px; padding: 0 8px; box-sizing: border-box;
+      border: 1px solid #fff3; background: #000a; color: #bbb; font: 600 13px system-ui, sans-serif; touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent; cursor: pointer; }
+    .tab-btn.on { display: block; }
+    #infoTab { top: calc(8px + env(safe-area-inset-top)); left: 0; border-left: 0; border-radius: 0 16px 16px 0; padding-left: calc(6px + env(safe-area-inset-left)); }
+    #texTab { right: 0; bottom: calc(var(--barH, 0px) + 8px); border-right: 0; border-radius: 16px 0 0 16px; padding-right: calc(6px + env(safe-area-inset-right)); }
+    /* The decoded textures, bottom right over the picture (above the bar). */
+    #tex { position: fixed; right: calc(8px + env(safe-area-inset-right)); bottom: calc(var(--barH, 0px) + 8px); width: min(38vw, 260px);
+      height: auto; display: none; border: 1px solid #fff4; border-radius: 4px; background: #000; z-index: 1; image-rendering: pixelated;
+      cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    #tex.ready { display: block; }
+    #tex.large { width: calc(100vw - 16px); max-height: calc(100vh - var(--barH, 0px) - 24px); object-fit: contain; }
+    /* Errors: a pill in the top right corner with their count, repeats
+       counted once; a tap opens the list, another closes it. */
+    #err { position: fixed; top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); display: none;
+      z-index: 3; font: 11px ui-monospace, monospace; color: #fdd; -webkit-tap-highlight-color: transparent; }
+    #err.on { display: block; }
+    #errPill { min-height: 32px; min-width: 32px; padding: 0 10px; border-radius: 16px; border: 1px solid #f886; background: #600c;
+      color: #fdd; font: 600 12px system-ui, sans-serif; cursor: pointer; touch-action: manipulation; float: right; }
+    #errList { display: none; clear: both; margin-top: 4px; width: min(calc(100vw - 16px), 520px); max-height: 40vh; overflow: auto;
+      white-space: pre-wrap; background: #600e; padding: 6px; border-radius: 6px; box-sizing: border-box; cursor: pointer; }
+    #err.open #errList { display: block; }
+  </style>
+</head>
+
+<body>
+  <div id="info">athv · starting…</div>
+  <!-- Manual ladder steps: − one down, + one up, A back to automatic. -->
+  <div id="steps"><button id="down" aria-label="one step down">−</button><button id="auto" class="on" aria-label="automatic">A</button><button id="up" aria-label="one step up">+</button></div>
+  <div id="bar"><div id="envs"></div><div id="rungs"></div><div id="credit"></div></div>
+  <div id="err"><button id="errPill" aria-label="errors"></button><div id="errList"></div></div>
+  <canvas id="tex"></canvas>
+  <button id="infoTab" class="tab-btn" aria-label="show the stats">i</button>
+  <button id="texTab" class="tab-btn" aria-label="show the decoded video">▦</button>
+  <script>
+    // The overlays' states, remembered per viewer (storage may be refused).
+    const panelState = (() => {
+      const key = "athv.panels";
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(key) ?? "{}") ?? {}; } catch (e) {}
+      return {
+        get: (name, fallback) => (["tab", "small", "large"].includes(saved[name]) ? saved[name] : fallback),
+        set: (name, value) => { saved[name] = value; try { localStorage.setItem(key, JSON.stringify(saved)); } catch (e) {} },
+      };
+    })();
+    // A panel and its tab: a tap cycles hidden (the tab) -> small -> large -> hidden.
+    function cyclePanel(name, panel, tab, fallback) {
+      const order = ["tab", "small", "large"];
+      let state = panelState.get(name, fallback);
+      const apply = () => {
+        for (const k of order) panel.classList.toggle(k, state === k);
+        tab.classList.toggle("on", state === "tab");
+      };
+      const next = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state = order[(order.indexOf(state) + 1) % order.length];
+        panelState.set(name, state);
+        apply();
+      };
+      panel.addEventListener("click", next);
+      tab.addEventListener("click", next);
+      apply();
+    }
+    if (new URLSearchParams(location.search).get("hud") === "0") document.getElementById("info").style.visibility = "hidden";
+    else cyclePanel("info", document.getElementById("info"), document.getElementById("infoTab"), "small");
+    if (new URLSearchParams(location.search).get("tex") !== "0")
+      cyclePanel("tex", document.getElementById("tex"), document.getElementById("texTab"), "tab");
+    // Errors, for a phone without a console: uncaught ones, rejected promises
+    // and console.error/warn, each distinct message once with its count (the
+    // last 12), in a pill that opens on a tap, with the viewport's sizes.
+    {
+      const box = document.getElementById("err");
+      const pill = document.getElementById("errPill");
+      const list = document.getElementById("errList");
+      const seen = new Map();
+      let total = 0;
+      const toggle = (e) => { e.preventDefault(); e.stopPropagation(); box.classList.toggle("open"); };
+      pill.addEventListener("click", toggle);
+      list.addEventListener("click", toggle);
+      const add = (kind, args) => {
+        const text = `${kind}: ${[...args].map((a) => (a && a.message) || String(a)).join(" ")}`.slice(0, 300);
+        const n = seen.get(text) ?? 0;
+        seen.delete(text);   // the latest last
+        seen.set(text, n + 1);
+        total++;
+        while (seen.size > 12) seen.delete(seen.keys().next().value);
+        pill.textContent = `⚠ ${total} ${total === 1 ? "error" : "errors"}`;
+        list.textContent = [...[...seen].map(([t, n]) => (n > 1 ? `${t} (×${n})` : t)),
+          `view ${innerWidth}x${innerHeight} · visual ${Math.round(visualViewport?.width ?? 0)}x${Math.round(visualViewport?.height ?? 0)} · doc ${document.documentElement.scrollWidth}`].join("\n");
+        box.classList.add("on");
+      };
+      addEventListener("error", (e) => add("error", [e.message, `${e.filename}:${e.lineno}`]));
+      addEventListener("unhandledrejection", (e) => add("rejected", [e.reason]));
+      for (const k of ["error", "warn"]) {
+        const f = console[k].bind(console);
+        console[k] = (...a) => { add(k, a); f(...a); };
+      }
+    }
+  </script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "../js/vendor/three/build/three.module.js",
+        "three/webgpu": "../js/vendor/three/build/three.webgpu.js",
+        "three/addons/": "../js/vendor/three/examples/jsm/",
+        "@sparkjsdev/spark": "../../dist/spark.module.js",
+        "@sparkjsdev/spark/webgpu": "../../dist/spark.webgpu.module.js"
+      }
+    }
+  </script>
+  <script type="module">
+    // athenea's gaussians as HEVC planes (.athv), drawn by sparkwebGPU.
+    //   (default)        records from the server's WebSocket (/ws), live
+    //   ?file=<url>      a whole .athv fetched once and played in a loop
+    //   ?ladder=<url>    an adaptive stream over HTTP: the index.json of
+    //                    tools/srt-live/segment.mjs, segments fetched ahead and
+    //                    the rendition chosen by throughput (?maxMbps=N caps the
+    //                    download rate, a test; ?cache=0 fetches every loop again);
+    //                    backgrounds from env/index.json beside it (?envs=<url>),
+    //                    ?env=<id or url> the first one
+    //   ?fps=N           file mode's rate (default the file's)
+    //   ?rendition=N     which rendition of a stream (default the manifest's first)
+    //   ?frame=N         file mode: show only source frame N (a still, for comparisons)
+    //   ?view=athenea    athenea's reference camera (FORMAT.md §7), 1:1 viewport
+    //   ?size=WxH        fixed canvas size in CSS px (default the window)
+    //   ?bg=RRGGBB       background (default 202024)
+    //   ?hud=0           no stats panel (clean captures)
+    //   ?slow=N          a test: the main thread held N ms a drawn frame (a draw
+    //                    that falls behind the stream)
+    //   ?blend=linear    blend in linear light (default sRGB values, as athenea)
+    //   ?kernel=spark    Spark's splat alpha and cut (default athenea's)
+    //   ?env=<url>       an environment without the stream's ANC (?envIntensity=,
+    //                    ?envToWorld=9 numbers row-major, map -> stream space)
+    //   ?stddev=N        splat cut-off in standard deviations (default Spark's sqrt 8)
+    //   ?exposure=N      a relightable stream (FORMAT.md §9c): stops on the light
+    //                    it is lit by (the map's, or with no background a soft
+    //                    white dome)
+    // The anti-alias follows the stream: antialiased (FORMAT.md §2) is
+    // athenea's +0.3 px^2 on the 2D covariance with the opacity scaled by
+    // sqrt(det / det') (Spark's blurAmount 0.3, faint splats dropped as
+    // athenea does); otherwise 3DGS's +0.3 without compensation.
+    // Stats: frames drawn a second, records and Mbit/s in, decode ms, and
+    // the delay from the producer's send time (ptp_ns, the Mac's clock,
+    // offset by NTP-style pings over the socket) to the frame being drawn.
+    import * as THREE from "three/webgpu";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GpuSplatSource, WgpuSplatRenderer } from "@sparkjsdev/spark/webgpu";
+    import { AthvDecoder, readFileHeader, readPrefix, splitFile, splitRecords } from "./athv-player.js";
+    import { AthvRelight, EnvBackground, parseRGBE } from "./athv-env.js";
+
+    const info = document.getElementById("info");
+    const params = new URLSearchParams(location.search);
+    const fail = (msg) => {
+      info.textContent = msg;
+      throw new Error(msg);
+    };
+    if (!navigator.gpu) fail("WebGPU is not available in this browser.");
+    if (typeof VideoDecoder === "undefined") fail("WebCodecs is not available in this browser.");
+
+    const fixed = params.get("size")?.split("x").map(Number);
+    const viewW = () => fixed?.[0] ?? window.innerWidth;
+    // The ladder's button bar sits under the picture, not over it.
+    const bar = document.getElementById("bar");
+    const rungBar = document.getElementById("rungs");
+    const viewH = () => fixed?.[1] ?? window.innerHeight - (bar.style.display === "flex" ? bar.offsetHeight : 0);
+    const renderer = new THREE.WebGPURenderer();
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, Number(params.get("dpr") ?? 2)));
+    renderer.setSize(viewW(), viewH());
+    document.body.appendChild(renderer.domElement);
+    await renderer.init();
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(`#${params.get("bg") ?? "202024"}`);
+    const camera = new THREE.PerspectiveCamera(39.6, viewW() / viewH(), 0.005, 20);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    window.__view = { camera, controls };
+    controls.enableDamping = true;
+    // The default view takes in the whole sparrow, wings up or down, at any
+    // aspect (a phone held upright too): its middle and half extents over the
+    // loop (three's units, as drawn), seen from the front and a little above,
+    // until the viewer moves the camera.
+    // ?look=cx,cy,cz,halfX,halfY and ?from=x,y,z: another stream's middle,
+    // half extents and side (three's units, as drawn).
+    const look = params.get("look")?.split(",").map(Number);
+    const birdCentre = look ? new THREE.Vector3(look[0], look[1], look[2]) : new THREE.Vector3(0, 0.048, 0);
+    const birdHalf = look ? { x: look[3], y: look[4] } : { x: 0.15, y: 0.1 };
+    const from = params.get("from")?.split(",").map(Number);
+    const birdFrom = (from ? new THREE.Vector3(from[0], from[1], from[2]) : new THREE.Vector3(0, 0.03, 0.32)).normalize();
+    let userMoved = params.get("view") === "athenea";
+    controls.addEventListener("start", () => { userMoved = true; });
+    function frameBird() {
+      const t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+      const d = Math.max(birdHalf.y / t, birdHalf.x / (t * camera.aspect));
+      camera.position.copy(birdCentre).addScaledVector(birdFrom, d);
+      controls.target.copy(birdCentre);
+    }
+    // ?eye=x,y,z&at=x,y,z (three's units) and ?fov= (vertical degrees): a
+    // fixed camera, as an engine frame's, to compare the two.
+    if (params.has("fov")) camera.fov = Number(params.get("fov"));
+    if (params.has("eye") && params.has("at")) {
+      const e = params.get("eye").split(",").map(Number);
+      const t = params.get("at").split(",").map(Number);
+      camera.position.set(e[0], e[1], e[2]);
+      controls.target.set(t[0], t[1], t[2]);
+      camera.lookAt(controls.target);
+      userMoved = true;
+    }
+    if (params.get("view") === "athenea") {
+      // FORMAT.md §7 in a Z-up world; three is y-up: (x, y, z) -> (x, z, -y).
+      const zUp = (x, y, z) => new THREE.Vector3(x, z, -y);
+      const eye = zUp(0.38, -0.48, 0.2);
+      const forward = zUp(-0.584063, 0.768504, -0.261291);
+      camera.position.copy(eye);
+      camera.up.copy(zUp(-0.158103, 0.20803, 0.96526));
+      const look = eye.clone().addScaledVector(forward, eye.length());
+      camera.lookAt(look);
+      controls.target.copy(look);
+    }
+    const target = new THREE.RenderTarget(1, 1, { depthTexture: new THREE.DepthTexture(1, 1), type: THREE.HalfFloatType });
+    const output = new THREE.QuadMesh(new THREE.MeshBasicNodeMaterial({ colorNode: THREE.TSL.texture(target.texture) }));
+    function resize() {
+      document.documentElement.style.setProperty("--barH", `${bar.style.display === "flex" ? bar.offsetHeight : 0}px`);
+      camera.aspect = viewW() / viewH();
+      camera.updateProjectionMatrix();
+      if (!userMoved) frameBird();
+      renderer.setSize(viewW(), viewH());
+      const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+      target.setSize(size.x, size.y);
+    }
+    resize();
+    window.addEventListener("resize", resize);
+
+    // athenea composites the display-referred colours as sRGB values; with
+    // its kernel too that matches its render best (ladder r0 frame 1: 44.6 dB
+    // on the bird against 42.3 in linear light). ?blend=linear to compare.
+    const splats = new WgpuSplatRenderer(renderer, {
+      srgbBlend: params.get("blend") !== "linear",
+      // athenea's splat alpha and cut (DRAW_ATHENEA), so the player draws
+      // what the engine draws; ?kernel=spark for Spark's.
+      kernel: params.get("kernel") ?? "athenea",
+      ...(params.has("stddev") ? { maxStdDev: Number(params.get("stddev")) } : {}),
+      ...(params.has("aa") ? { aaFilter: params.get("aa") } : {}),
+      // ?opt=key:value,... any renderer option (numbers, true/false, strings).
+      ...Object.fromEntries(
+        (params.get("opt") ?? "").split(",").filter(Boolean).map((kv) => {
+          const [k, v] = kv.split(":");
+          return [k, v === "true" ? true : v === "false" ? false : Number.isNaN(Number(v)) ? v : Number(v)];
+        }),
+      ),
+    });
+    function antialias(on) {
+      Object.assign(splats.options, on
+        ? { blurAmount: 0.3, preBlurAmount: 0, faintSplats: params.get("faint") ?? "drop" }
+        : { blurAmount: 0, preBlurAmount: 0.3, faintSplats: "drop" });
+      splats.markDirty();
+    }
+    // 3DGS PLY space (x right, y down, z forward) to three's y-up.
+    const holder = new THREE.Object3D();
+    holder.rotation.x = Math.PI;
+    let source = null;
+    // A MEDIUM (FORMAT.md §8f, header flag bit 8): the renderer's volume
+    // option draws each splat by its optical depth; the stream's space is a
+    // volume's world, y up as three's; the near and far planes from its size.
+    function volumeView(h) {
+      if (!h.volume) return;
+      // ?volume=0: the plain viewer's opacity instead, to compare.
+      // The splats carry linear radiance (the decoder undoes the stream's
+      // Reinhard): blended in linear light in float, Reinhard applied on the
+      // way out, as athenea draws a medium.
+      Object.assign(splats.options, { volume: params.get("volume") !== "0", srgbBlend: false, hdr: true });
+      const t = THREE.TSL.texture(target.texture);
+      output.material.colorNode = THREE.TSL.vec4(t.rgb.div(t.rgb.add(1.0)), 1.0);
+      output.material.needsUpdate = true;
+      splats.markDirty();
+      // ?up=z: a simulation's world with z up (Blender, Mantaflow) turned to
+      // three's y up; ?look and ?from stay in three's units, as drawn.
+      holder.rotation.x = params.get("up") === "z" ? -Math.PI / 2 : 0;
+      if (!params.has("bg")) scene.background = new THREE.Color("#050506");
+      // A medium's splats are wide and soft and many cover each pixel: one
+      // pixel a CSS pixel unless ?dpr says otherwise (a quarter of the fill on
+      // a phone's 2x or 3x screen).
+      if (!params.has("dpr")) {
+        renderer.setPixelRatio(1);
+        resize();
+      }
+      const size = Math.max(birdHalf.x, birdHalf.y);
+      camera.near = size * 0.01;
+      camera.far = size * 100;
+      camera.updateProjectionMatrix();
+      controls.maxDistance = Math.max(size * 20, 3 * camera.position.distanceTo(controls.target));
+    }
+
+    // Clock: offset of the Mac's CLOCK_REALTIME (ms) from this page's Date.now().
+    let clockOffset = 0;
+    let bestRtt = Infinity;
+
+    const stats = { drawn: 0, delay: [], lastDelay: NaN, bytes0: 0, records0: 0, t0: performance.now() };
+    let decoder = null;
+    // The textures as they play: each decoded picture (opacity and colour
+    // planes, the chroma as the browser converts it) drawn into a box at the
+    // bottom right, over the picture, behind a tab until it is asked for (a
+    // tap cycles it: small, large, hidden); ?tex=0 leaves it out.
+    const texBox = document.getElementById("tex");
+    const texCtx = params.get("tex") === "0" ? null : texBox.getContext("2d");
+    function showPicture(frame) {
+      if (!texCtx) return;
+      const w = frame.displayWidth, h = frame.displayHeight;
+      if (texBox.width !== w || texBox.height !== h) {
+        texBox.width = w;
+        texBox.height = h;
+      }
+      texCtx.drawImage(frame, 0, 0, w, h);
+      texBox.classList.add("ready");
+      texBox.title = `${w}x${h}`;
+    }
+    // A picture the browser's decoder fails on: the decoder recovers at the
+    // next key by itself; a ladder sets this to step down from a rung that
+    // keeps failing. Otherwise the first few failures are reported.
+    let onDecodeFailure = null;
+    let failuresReported = 0;
+    function makeDecoder(capacity) {
+      decoder = new AthvDecoder(splats.device, {
+        capacity,
+        onError: (e, failure) => {
+          // A stream this player has no code for: said in the panel, not skipped in silence.
+          if (failure?.refused) {
+            console.error(`athv: cannot play this stream: ${failure.message}`);
+            document.getElementById("info").textContent = `athv · cannot play this stream: ${failure.message}`;
+            return;
+          }
+          if (onDecodeFailure && failure) return onDecodeFailure(e, failure);
+          if (++failuresReported <= 3) console.error(`athv: decoder failed (${e?.message ?? e}), starting again at the next key`);
+        },
+        onFrame: (frame, f) => {
+          if (f.hidden) return;
+          if (!source) {
+            const numSh = decoder.manifest ? (AthvDecoder.hasSh(decoder.manifest) ? 1 : 0) : decoder.numSh;
+            source = new GpuSplatSource("ext", capacity, decoder.buffer, numSh ? decoder.sh : null, numSh, undefined, undefined, params.get("lod") !== "0");
+            // One uint4 of harmonics a splat (degree 1 only).
+            source.shStride = 1;
+            splats.add(source, holder);
+          }
+          // A relightable frame is lit before it is drawn (the render loop).
+          if (f.relightable) relit.frame = true;
+          relit.on = f.relightable === true;
+          splats.markDirty();
+          stats.drawn++;
+          if (f.ptpNs) stats.lastDelay = Date.now() + clockOffset - Number(f.ptpNs / 1000000n);
+        },
+      });
+      window.__athv = decoder;
+      decoder.onPicture = showPicture;
+      if (params.has("ema")) decoder.emaKeep = Number(params.get("ema"));
+      if (params.has("geo")) decoder.geoGain = Number(params.get("geo"));
+      if (params.has("geoVel")) decoder.geoVelocity = Number(params.get("geoVel"));
+      if (params.has("fade")) decoder.fadeFrames = Number(params.get("fade"));
+    }
+
+    // The environment: an ANC record (type 2) of the stream, or ?env=<url>.
+    // URLs resolve against the server's root (env/x.hdr is /env/x.hdr).
+    const env = new EnvBackground(splats.device, "rgba16float");
+    // RELIGHTABLE STREAMS (FORMAT.md §9c): the splats carry albedo and
+    // occlusion; AthvRelight lights them by the background's map (its nine
+    // harmonics, taken on the GPU when a map loads) or, with no background, by
+    // a soft white dome. Run when a frame is decoded, the map changes or the
+    // eye moves. ?exposure=N stops on the light.
+    const relight = new AthvRelight(splats.device);
+    const relit = { on: false, frame: false, lit: null, eye: "", version: -1, gain: 2 ** Number(params.get("exposure") ?? 0) };
+    window.__relight = relight;
+    function relightSplats() {
+      if (!relit.on || !source || !decoder) return;
+      const wanted = env.enabled && env.texture ? env.texture : null;
+      if (wanted !== relit.lit) {
+        relit.lit = wanted;
+        if (wanted) relight.project(wanted);
+        else relight.neutral();
+      }
+      holder.updateMatrixWorld();
+      const eye = camera.position.clone().applyMatrix4(holder.matrixWorld.clone().invert());
+      const eyeKey = eye.toArray().map((v) => v.toFixed(5)).join(",");
+      if (!relit.frame && eyeKey === relit.eye && relight.version === relit.version) return;
+      relit.frame = false;
+      relit.eye = eyeKey;
+      relit.version = relight.version;
+      // Without a map the dome stands upright in the stream's space (§9b).
+      const t = wanted ? envState.toWorld : [1, 0, 0, 0, -1, 0, 0, 0, -1];
+      const gain = (wanted ? envState.gain : 1) * relit.gain;
+      relight.run(decoder.aux, decoder.buffer, decoder.drawnCount, eye.toArray(),
+        [t[0], t[3], t[6], t[1], t[4], t[7], t[2], t[5], t[8]], gain);
+      splats.markDirty();
+    }
+    const envState = { url: null, toWorld: [1, 0, 0, 0, 1, 0, 0, 0, 1], yaw: null, gain: 1, background: true, loading: null };
+    async function applyEnvironment(e) {
+      if (!e) return;
+      envState.toWorld = e.toWorld?.flat?.() ?? envState.toWorld;
+      envState.yaw = null;
+      envState.gain = (e.intensity ?? 1) * 2 ** (e.exposure ?? 0);
+      envState.background = e.background !== false;
+      if (e.url && e.url !== envState.url) {
+        envState.url = e.url;
+        const url = new URL(e.url, `${location.origin}/`).href;
+        envState.loading = fetch(url).then((r) => r.arrayBuffer()).then((b) => env.setImage(parseRGBE(b)));
+        await envState.loading;
+      }
+    }
+    function readAnc(record) {
+      const v = new DataView(record.buffer, record.byteOffset, record.byteLength);
+      const json = JSON.parse(new TextDecoder().decode(record.subarray(32, 32 + v.getUint32(28, true))));
+      applyEnvironment(json.environment).catch((err) => console.error("environment", err));
+    }
+    if (params.has("env") && !params.has("ladder")) {
+      const r = (params.get("envToWorld") ?? "1,0,0,0,-1,0,0,0,-1").split(",").map(Number);
+      applyEnvironment({ url: params.get("env"), intensity: Number(params.get("envIntensity") ?? 1),
+        toWorld: [r.slice(0, 3), r.slice(3, 6), r.slice(6, 9)] });
+    }
+
+    const rendition = params.has("rendition") ? Number(params.get("rendition")) : null;
+    const file = params.get("file");
+    let mode;
+    if (file) {
+      mode = "file";
+      info.textContent = `athv · downloading ${file}…`;
+      const bytes = new Uint8Array(await (await fetch(file)).arrayBuffer());
+      const { header, records } = splitFile(bytes);
+      const fps = Number(params.get("fps") ?? header.rateNum / header.rateDen);
+      // The largest frame decides the buffer: firstSplat + splats of its last picture.
+      let capacity = 0;
+      for (const rec of records) {
+        const v = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
+        capacity = Math.max(capacity, v.getUint32(52, true));
+      }
+      makeDecoder(capacity);
+      decoder.setHeader(header);
+      decoder.loopFrames = records.reduce((n, rec) => Math.max(n, new DataView(rec.buffer, rec.byteOffset, rec.byteLength).getUint32(32, true) + 1), 0);
+      antialias(header.antialiased);
+      volumeView(header);
+      // Group the records by frame and feed one frame per tick.
+      const frames = [];
+      for (const rec of records) {
+        const v = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
+        const f = v.getUint32(8, true);
+        (frames[f] ??= []).push(rec);
+      }
+      // As the producer does, each frame played gets the next presentation
+      // index (prefix @8): a file's own source index wraps at its loop, and
+      // the decoder reads a step back as a gap.
+      let presented = 0;
+      const play = (records) => {
+        for (const rec of records)
+          new DataView(rec.buffer, rec.byteOffset, rec.byteLength).setUint32(8, presented, true);
+        presented++;
+        for (const rec of records) decoder.push(rec);
+      };
+      let k = 0;
+      const still = params.has("frame") ? Number(params.get("frame")) : null;
+      if (still !== null) {
+        decoder.noSkip = true;
+        // A geometry layer of residuals needs its chain: the frames from the
+        // last key (or, staggered, a full interval) up to the one shown.
+        const n = frames.length;
+        const first = !header.geometry || header.geometryInterval <= 1
+          ? still
+          : header.geometryStagger
+            ? still - header.geometryInterval
+            : still - (still % header.geometryInterval);
+        for (let f = first; f <= still; f++) play(frames[((f % n) + n) % n]);
+      }
+      else setInterval(() => {
+        if (decoder.decoder && decoder.decoder.decodeQueueSize > 8) return;
+        play(frames[k % frames.length]);
+        k++;
+      }, 1000 / fps);
+    } else if (params.get("ladder")) {
+      // An adaptive stream from static hosting, as HLS: the index of
+      // tools/srt-live/segment.mjs names every rendition's segments (about a
+      // second each, each starting at an IDR and a geometry key in every
+      // rendition, the boundaries shared). Segments are fetched ahead of
+      // play (a buffer of ?buffer= s, default 3); each download measures the
+      // throughput (two moving averages, a fast and a slow one, the lower
+      // taken). The rendition changes only where a segment starts.
+      // Rules, as the live controller's: down at once on a stall (nothing to
+      // play), a download slower than its own play time, or a draw under 85%
+      // of the rate for 3 s; up one step after 5 s clean when the next step's
+      // bit rate fits 70% of the throughput (an up undone within 15 s bars
+      // that step for a minute). The first segment comes from the lowest step;
+      // its download picks where play starts.
+      mode = "ladder";
+      const indexUrl = new URL(params.get("ladder"), location.href).href;
+      info.textContent = `athv · ${indexUrl}…`;
+      const index = await (await fetch(indexUrl)).json();
+      if (index.format !== "athv-ladder") fail(`${indexUrl}: not an athv ladder index`);
+      const fps = index.fps.num / index.fps.den;
+      const unbase64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+      // Bottom step first (index + 1 is a step up); athenea lists r0, the best, first.
+      const ladder = [...index.renditions].reverse().map((r) => ({
+        ...r,
+        header: readFileHeader(new DataView(unbase64(r.header).buffer)),
+        mbps: r.averageBandwidth / 1e6,
+      }));
+      makeDecoder(index.maxGaussians);
+      // Frames are fed only as fast as they decode: none is skipped (a
+      // skipped frame breaks the geometry chain until the next key).
+      decoder.noSkip = true;
+      decoder.loopFrames = index.frames;
+      decoder.setHeader(ladder[0].header);
+      antialias(ladder[0].header.antialiased);
+      volumeView(ladder[0].header);
+      const targetBuffer = Number(params.get("buffer") ?? 3);
+      const useCache = params.get("cache") !== "0";
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      const state = {
+        maxMbps: params.has("maxMbps") ? Number(params.get("maxMbps")) : Number.POSITIVE_INFINITY,
+        queue: [], // segments to play: { step, segment, frames: [[records]], at }
+        next: 0, // the segment the fetcher asks for next
+        generation: 0, // bumped on a flush; a download of an older one is dropped
+        abort: null,
+        playing: -1, // the step whose frames are being shown
+        started: false,
+        stalled: false,
+        stalls: 0,
+        switches: [],
+        lastMbps: 0,
+        notice: "", // a rung that would not decode (shown in the stats)
+        fast: 0,
+        slow: 0,
+        downloads: 0,
+        cache: new Map(),
+        cacheBytes: 0,
+        buffered() {
+          return this.queue.reduce((a, s) => a + s.frames.length - s.at, 0) / fps;
+        },
+        get throughput() {
+          return Math.min(this.fast, this.slow);
+        },
+      };
+      window.__ladder = state;
+
+      // One segment, its bytes read as they come (capped at maxMbps, a test).
+      // `tooSlow(got, ms)` is asked as bytes come: true gives up (null back).
+      async function download(url, size, signal, tooSlow) {
+        const t0 = performance.now();
+        const res = await fetch(url, { signal, cache: useCache ? "default" : "no-store" });
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+        const out = new Uint8Array(size);
+        const reader = res.body.getReader();
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (got + value.length > out.length) throw new Error(`${url}: larger than the index says`);
+          out.set(value, got);
+          got += value.length;
+          if (Number.isFinite(state.maxMbps)) {
+            const wait = t0 + (got * 8) / (state.maxMbps * 1000) - performance.now();
+            if (wait > 0) await sleep(wait);
+          }
+          if (got < size && tooSlow(got, performance.now() - t0)) {
+            reader.cancel().catch(() => {});
+            return { bytes: null, got, ms: performance.now() - t0 };
+          }
+        }
+        if (got !== size) throw new Error(`${url}: ${got} bytes, the index says ${size}`);
+        return { bytes: out, ms: performance.now() - t0 };
+      }
+
+      const abr = {
+        ladder,
+        index: 0,
+        reason: "start",
+        manual: false,
+        failedUntil: new Map(),
+        trial: null,
+        slowSeconds: 0,
+        cleanSeconds: 0,
+        heldUntil: 0,
+        startPicked: false,
+        // `flush`: drop what is buffered past the segment playing, so the
+        // choice shows at the next boundary (a hand choice, a step down).
+        select(k, reason, flush = false) {
+          k = Math.max(0, Math.min(ladder.length - 1, k));
+          this.reason = reason;
+          if (k === this.index) return;
+          const now = performance.now();
+          if (this.trial && k < this.index && now - this.trial.at < 15000)
+            this.failedUntil.set(this.trial.index, now + 60000);
+          this.trial = k > this.index && this.startPicked ? { index: k, at: now } : null;
+          this.index = k;
+          this.cleanSeconds = 0;
+          this.slowSeconds = 0;
+          if (flush) flushAhead();
+          drawRungs();
+        },
+        // The highest step whose bit rate fits 70% of `mbps` (not one
+        // barred, as a step this device cannot decode).
+        fitting(mbps) {
+          let k = 0;
+          const now = performance.now();
+          ladder.forEach((r, i) => {
+            if (r.mbps <= 0.7 * mbps && !((this.failedUntil.get(i) ?? 0) > now)) k = i;
+          });
+          return k;
+        },
+        measured(step, mbps, segMbps) {
+          if (!this.startPicked) {
+            this.startPicked = true;
+            if (!this.manual) this.select(this.fitting(mbps), `start (${mbps.toFixed(0)} Mbit/s)`);
+            return;
+          }
+          if (this.manual) return;
+          // Slower than real time: that step cannot be sustained.
+          if (step === this.index && mbps < segMbps && this.index > 0)
+            this.select(Math.min(this.index - 1, this.fitting(state.throughput)),
+              `down: ${mbps.toFixed(0)} Mbit/s for a ${segMbps.toFixed(0)} Mbit/s segment`);
+        },
+        stalled() {
+          if (!this.manual && this.index > 0) this.select(this.index - 1, "down: stalled", true);
+        },
+        // The step shown changed (at a segment boundary): judge it afresh.
+        shown() {
+          this.heldUntil = performance.now() + 3000;
+          this.cleanSeconds = 0;
+          this.slowSeconds = 0;
+        },
+        tick() {
+          if (this.manual || !this.startPicked || params.get("abr") === "0") return;
+          const now = performance.now();
+          if (now < this.heldUntil || state.stalled || state.playing !== this.index) return;
+          const drawn = stats.fps ?? 0;
+          this.slowSeconds = drawn < 0.85 * fps ? this.slowSeconds + 1 : 0;
+          if (this.slowSeconds >= 3 && this.index > 0)
+            return this.select(this.index - 1, `down: ${drawn.toFixed(1)} fps drawn`, true);
+          this.cleanSeconds = drawn >= 0.97 * fps ? this.cleanSeconds + 1 : 0;
+          const next = ladder[this.index + 1];
+          if (!next || (this.failedUntil.get(this.index + 1) ?? 0) > now) return;
+          if (this.cleanSeconds >= 5 && next.mbps <= 0.7 * state.throughput)
+            this.select(this.index + 1, `up: ${state.throughput.toFixed(0)} Mbit/s, 5 s clean`);
+        },
+      };
+      window.__abr = abr;
+
+      // A rung the browser's decoder fails on (a phone's hardware decoder
+      // may refuse what a desktop's takes): the first failure is retried at
+      // the next key; a second bars that rung and the ones above it for the
+      // session and steps down, even from a rung fixed by hand, with one
+      // line on screen saying so. Failures on the lowest rung are retried.
+      const decodeFailures = new Map();
+      onDecodeFailure = (e, failure) => {
+        const found = ladder.findIndex((r) => r.header === failure.header);
+        const step = found >= 0 ? found : Math.max(0, state.playing);
+        const n = (decodeFailures.get(step) ?? 0) + 1;
+        decodeFailures.set(step, n);
+        const label = ladder[step].label;
+        const what = `${label} (${failure.width}x${failure.height}, ${failure.codec})`;
+        if (n === 1) console.warn(`athv: ${what} failed to decode: ${failure.message}; trying again at the next key`);
+        if (n < 2) return;
+        if (step === 0) {
+          state.notice = `the decoder fails on ${what}: ${failure.message} (${n} times)`;
+          if (n === 2) console.error(`athv: ${state.notice}`);
+          return;
+        }
+        if ((abr.failedUntil.get(step) ?? 0) === Infinity) return;
+        abr.manual = false;
+        abr.select(Math.min(abr.index, step - 1), `down: ${label} does not decode here`, true);
+        for (let j = step; j < ladder.length; j++) abr.failedUntil.set(j, Infinity);
+        state.notice = `${what} does not decode on this device (${failure.message}): playing ${ladder[step - 1].label}`;
+        console.error(`athv: ${state.notice}`);
+        drawRungs();
+      };
+
+      function flushAhead() {
+        // Keep the segment being played; the rest is fetched again.
+        // (and the one after it when the playing one is nearly over, so a
+        // hand choice does not stall on its own download)
+        const head = state.queue[0];
+        const keep = head && head.at > 0 ? [head] : [];
+        if (keep.length && head.frames.length - head.at < fps / 2 && state.queue[1]) keep.push(state.queue[1]);
+        state.next = keep.length ? (keep[keep.length - 1].segment + 1) % index.segments.length : (head?.segment ?? state.next);
+        state.queue = keep;
+        state.generation++;
+        state.abort?.abort();
+      }
+
+      async function fetcher() {
+        for (;;) {
+          if (state.buffered() >= targetBuffer) {
+            await sleep(50);
+            continue;
+          }
+          const generation = state.generation;
+          const step = abr.index;
+          const rung = ladder[step];
+          const segment = state.next;
+          const seg = rung.segments[segment];
+          const url = new URL(seg.url, indexUrl).href;
+          let bytes = useCache ? state.cache.get(url) : null;
+          if (!bytes) {
+            state.abort = new AbortController();
+            let got;
+            // A download that will not end before the buffer runs out is given
+            // up for a lower step (not the lowest, nor a step fixed by hand).
+            const tooSlow = (n, ms) => {
+              if (ms < 250 || step === 0 || abr.manual) return false;
+              const left = ((seg.bytes - n) * ms) / n;
+              return left > state.buffered() * 1000 + 250;
+            };
+            try {
+              got = await download(url, seg.bytes, state.abort.signal, tooSlow);
+            } catch (err) {
+              if (generation !== state.generation) continue; // flushed meanwhile
+              console.error(err);
+              info.textContent = `athv · ${err.message}, retrying…`;
+              await sleep(1000);
+              continue;
+            }
+            if (generation !== state.generation) continue;
+            if (!got.bytes) {
+              const mbps = (got.got * 8) / got.ms / 1000;
+              state.lastMbps = mbps;
+              state.fast = Math.min(state.fast, mbps);
+              state.slow = Math.min(state.slow, mbps);
+              abr.select(Math.min(step - 1, abr.fitting(mbps)), `down: ${mbps.toFixed(0)} Mbit/s, ${seg.url} given up`);
+              continue;
+            }
+            bytes = got.bytes;
+            const mbps = (seg.bytes * 8) / got.ms / 1000;
+            const segMbps = (seg.bytes * 8) / index.segments[segment].duration / 1e6;
+            state.lastMbps = mbps;
+            state.fast = state.downloads ? 0.5 * state.fast + 0.5 * mbps : mbps;
+            state.slow = state.downloads ? 0.85 * state.slow + 0.15 * mbps : mbps;
+            state.downloads++;
+            if (useCache) {
+              // The clip loops: keep segments (up to ~128 MB, oldest out first).
+              state.cache.set(url, bytes);
+              state.cacheBytes += bytes.length;
+              for (const [u, b] of state.cache) {
+                if (state.cacheBytes <= 128 << 20) break;
+                state.cache.delete(u);
+                state.cacheBytes -= b.length;
+              }
+            }
+            abr.measured(step, mbps, segMbps);
+            // The choice moved on (the first segment, or a step down): this one
+            // still plays -- it starts at a key -- unless a flush dropped it.
+            if (generation !== state.generation) continue;
+          }
+          const frames = [];
+          for (const rec of splitRecords(bytes)) {
+            const k = new DataView(rec.buffer, rec.byteOffset, rec.byteLength).getUint32(8, true);
+            (frames[k - index.segments[segment].start] ??= []).push(rec);
+          }
+          const grouped = frames.filter(Boolean);
+          // A segment starts at a key picture (diagnostic count otherwise).
+          const first = grouped[0]?.[0];
+          if (first && !(readPrefix(new DataView(first.buffer, first.byteOffset, first.byteLength)).flags & 1))
+            state.unkeyed = (state.unkeyed ?? 0) + 1;
+          state.queue.push({ step, segment, frames: grouped, at: 0 });
+          state.next = (segment + 1) % index.segments.length;
+        }
+      }
+      fetcher();
+
+      // Play: one frame a tick; each gets the next presentation index, as
+      // file mode does. A segment of another step starts only once the
+      // decoder is empty, so no frame of the old step is lost to the
+      // decoder's reconfiguration.
+      let presented = 0;
+      setInterval(() => {
+        const vd = decoder.decoder;
+        // Fed only as fast as pictures come out: the decoder's queue and the
+        // pictures sent and not yet out (a hardware decoder may take them off
+        // its queue long before it outputs them).
+        if (vd && (vd.decodeQueueSize > 1 || decoder.pending.size > 4)) return;
+        const head = state.queue[0];
+        if (!head) {
+          if (state.started && !state.stalled) {
+            state.stalled = true;
+            state.stalls++;
+            abr.stalled();
+          }
+          return;
+        }
+        // After a stall, wait for a segment's worth before playing on.
+        if (state.stalled && state.buffered() < Math.min(1, targetBuffer)) return;
+        if (head.at === 0 && head.step !== state.playing) {
+          if (state.playing >= 0 && (vd?.decodeQueueSize || decoder.pending.size)) return;
+          if (state.playing >= 0)
+            state.switches.push({ at: presented, from: ladder[state.playing].label, to: ladder[head.step].label, reason: abr.reason });
+          decoder.setHeader(ladder[head.step].header);
+          state.playing = head.step;
+          abr.shown();
+          drawRungs();
+        }
+        state.started = true;
+        state.stalled = false;
+        // Each record is copied before its frame field is set: the segment's
+        // bytes stay as downloaded. (They are cached for the next loop and
+        // grouped into frames by that field; set in place, a replayed
+        // segment came out in the wrong order, its key not first, and
+        // the decoder failed on it: "Decoder failure" in Safari.)
+        const records = head.frames[head.at++].map((rec) => rec.slice());
+        for (const rec of records)
+          new DataView(rec.buffer, rec.byteOffset, rec.byteLength).setUint32(8, presented, true);
+        presented++;
+        for (const rec of records) decoder.push(rec);
+        if (head.at === head.frames.length) state.queue.shift();
+      }, 1000 / fps);
+      setInterval(() => abr.tick(), 1000);
+
+      // The buttons: a step fixes it (shown from the next segment); Auto
+      // gives the choice back to the controller.
+      function drawRungs() {
+        rungBar.replaceChildren();
+        for (let k = ladder.length - 1; k >= 0; k--) {
+          const b = document.createElement("button");
+          b.textContent = ladder[k].label;
+          b.title = `${ladder[k].gaussians.toLocaleString()} gaussians, ${ladder[k].mbps.toFixed(0)} Mbit/s`;
+          b.classList.toggle("playing", k === state.playing);
+          b.classList.toggle("chosen", k === abr.index);
+          const barred = abr.failedUntil.get(k) === Infinity;
+          b.classList.toggle("failed", barred);
+          if (barred) b.title += " · did not decode on this device";
+          b.onclick = () => {
+            // Asked for by hand: a rung barred for failing is tried again.
+            if (barred) {
+              abr.failedUntil.delete(k);
+              decodeFailures.delete(k);
+              state.notice = "";
+            }
+            abr.manual = true;
+            abr.select(k, "fixed", true);
+            drawRungs();
+          };
+          rungBar.append(b);
+        }
+        const auto = document.createElement("button");
+        auto.textContent = "Auto";
+        auto.className = "auto";
+        auto.classList.toggle("on", !abr.manual);
+        auto.onclick = () => {
+          abr.manual = false;
+          abr.reason = "automatic";
+          abr.cleanSeconds = 0;
+          drawRungs();
+        };
+        rungBar.append(auto);
+        if (bar.style.display !== "flex") {
+          bar.style.display = "flex";
+          resize();
+        }
+      }
+      drawRungs();
+      // Backgrounds: the HDR environments listed in env/index.json beside the
+      // ladder (?envs=<url> another list), one button each and "No background".
+      // A map loads when first chosen; the choice is remembered on this
+      // device; ?env=<id or url> sets the first one. Each map is turned
+      // upright for the stream's space (FORMAT.md §9b: toWorld rows [1,0,0],
+      // [0,-1,0], [0,0,-1], the map's +Y up), then by its `yaw` (degrees,
+      // about up) so its best side is behind the bird; `intensity` scales it.
+      const envRow = document.getElementById("envs");
+      const credit = document.getElementById("credit");
+      const envsUrl = new URL(params.get("envs") ?? "../env/index.json", indexUrl).href;
+      let envList = [];
+      try {
+        const listed = await (await fetch(envsUrl)).json();
+        envList = listed.environments.map((e) => ({ ...e, url: new URL(e.file, envsUrl).href }));
+      } catch (err) {
+        console.warn("no environment list", envsUrl, err);
+      }
+      const asked = params.get("env");
+      if (asked && !envList.some((e) => e.id === asked))
+        envList.push({ id: "custom", name: "?env", url: new URL(asked, location.href).href,
+          intensity: Number(params.get("envIntensity") ?? 1), yaw: 0 });
+      const uprightToWorld = (yawDeg) => {
+        const a = ((yawDeg ?? 0) * Math.PI) / 180;
+        const c = Math.cos(a);
+        const s = Math.sin(a);
+        // [1,0,0; 0,-1,0; 0,0,-1] . rotY(a)
+        return [c, 0, s, 0, -1, 0, s, 0, -c];
+      };
+      const envRaw = new Map();
+      const envView = { choice: "none", loading: null, token: 0 };
+      window.__env = envView;
+      async function chooseEnv(id) {
+        const e = envList.find((x) => x.id === id);
+        envView.choice = e ? id : "none";
+        try {
+          localStorage.setItem("athv.env", envView.choice);
+        } catch {}
+        const token = ++envView.token;
+        envView.loading = null;
+        if (!e) {
+          env.enabled = false;
+          drawEnvs();
+          return;
+        }
+        envState.toWorld = uprightToWorld(e.yaw);
+        envState.yaw = e.yaw ?? 0;
+        envState.gain = e.intensity ?? 1;
+        envState.background = true;
+        if (envState.url === e.url && env.texture) {
+          env.enabled = true;
+          drawEnvs();
+          return;
+        }
+        env.enabled = false;
+        envView.loading = id;
+        drawEnvs();
+        try {
+          let raw = envRaw.get(e.url);
+          if (!raw) {
+            const res = await fetch(e.url);
+            if (!res.ok) throw new Error(`${e.url}: HTTP ${res.status}`);
+            raw = await res.arrayBuffer();
+            envRaw.set(e.url, raw);
+          }
+          if (token !== envView.token) return;
+          env.setImage(parseRGBE(raw));
+          envState.url = e.url;
+        } catch (err) {
+          console.error("environment", err);
+          if (token === envView.token) envView.choice = "none";
+        } finally {
+          if (token === envView.token) {
+            envView.loading = null;
+            drawEnvs();
+          }
+        }
+      }
+      function drawEnvs() {
+        envRow.replaceChildren();
+        for (const e of [{ id: "none", name: "No background" }, ...envList]) {
+          const b = document.createElement("button");
+          b.textContent = envView.loading === e.id ? `${e.name}…` : e.name;
+          b.classList.toggle("on", envView.choice === e.id);
+          b.classList.toggle("loading", envView.loading === e.id);
+          b.onclick = () => chooseEnv(e.id);
+          envRow.append(b);
+        }
+        const shown = envList.find((x) => x.id === envView.choice);
+        credit.innerHTML = shown?.credit ?? "";
+      }
+      if (envList.length) {
+        let first = asked ? (envList.find((e) => e.id === asked) ?? envList.find((e) => e.id === "custom")).id : null;
+        if (!first)
+          try {
+            first = localStorage.getItem("athv.env");
+          } catch {}
+        drawEnvs();
+        resize();
+        chooseEnv(first ?? "none");
+      }
+    } else {
+      mode = "live";
+      const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
+      const ping = () => ws.readyState === 1 && ws.send(JSON.stringify({ t: "ping", c: Date.now() }));
+      ws.onopen = () => {
+        info.textContent = "athv · connected, waiting for the manifest…";
+        for (let i = 0; i < 8; i++) setTimeout(ping, i * 100);
+        setInterval(ping, 2000);
+      };
+      ws.onclose = () => { info.textContent += "\nsocket closed"; };
+
+      // Rendition choice (ABR), as a video player does, over athenea's LoD
+      // ladder: the link measured once (a burst of 8 MiB), then each second
+      // the frames the server had to drop for this client, the frames drawn
+      // against the stream's rate (decode and draw cost together) and the
+      // delay. Down at once on drops, a late stream or too slow a draw; up
+      // after 10 s clean if the next step's bit rate fits 70% of the link,
+      // or after 20 s clean as a try (a try undone within 15 s bars that
+      // step for a minute).
+      // ?rendition=N fixes one; ?abr=0 keeps the first.
+      const probe = { active: false, bytes: 0, start: 0 };
+      const abr = {
+        ladder: [],
+        index: -1,
+        linkMbps: 0,
+        drops: [],
+        // Steps tried and given up (index -> until when), and the last try.
+        failedUntil: new Map(),
+        trial: null,
+        slowSeconds: 0,
+        cleanSeconds: 0,
+        heldUntil: 0,
+        reason: "",
+        start(manifest) {
+          this.fps = manifest.fps.num / manifest.fps.den;
+          // athenea numbers its ladder best first (r0 the best): bottom step
+          // first here, so index + 1 is a step up.
+          this.ladder = [...manifest.renditions].sort((a, b) => b.id - a.id);
+          if (rendition !== null) return this.select(this.ladder.findIndex((r) => r.id === rendition), "fixed");
+          probe.active = true;
+          probe.bytes = 0;
+          probe.start = performance.now();
+          ws.send(JSON.stringify({ t: "bw", mb: 8 }));
+        },
+        probed(mbps) {
+          this.linkMbps = mbps;
+          // A phone starts at or under ~160k gaussians (its draw budget); then by the link.
+          const phone = matchMedia("(pointer: coarse)").matches;
+          let k = 0;
+          this.ladder.forEach((r, i) => {
+            if (r.meanMbps <= 0.7 * mbps && (!phone || r.gaussians <= 160000)) k = i;
+          });
+          this.select(k, `start (link ${mbps.toFixed(0)} Mbit/s)`);
+        },
+        select(k, reason) {
+          k = Math.max(0, Math.min(this.ladder.length - 1, k));
+          if (k === this.index) return;
+          // Down soon after trying a step up: that step waits a minute.
+          const now = performance.now();
+          if (this.trial && k < this.index && now - this.trial.at < 15000)
+            this.failedUntil.set(this.trial.index, now + 60000);
+          this.trial = k > this.index && this.index >= 0 ? { index: k, at: now } : null;
+          this.index = k;
+          this.reason = reason;
+          this.heldUntil = performance.now() + 5000;
+          this.cleanSeconds = 0;
+          this.slowSeconds = 0;
+          ws.send(JSON.stringify({ t: "rendition", id: this.ladder[k].id }));
+        },
+        dropped() {
+          this.drops.push(performance.now());
+        },
+        tick() {
+          if (this.index < 0 || params.get("abr") === "0" || rendition !== null || this.manual) return;
+          const now = performance.now();
+          this.drops = this.drops.filter((t) => now - t < 3000);
+          const slow = (stats.fps ?? 0) < 0.85 * this.fps;
+          this.slowSeconds = slow ? this.slowSeconds + 1 : 0;
+          const late = stats.lastDelay > 800;
+          if (now < this.heldUntil) return;
+          if (this.drops.length >= 1) return this.select(this.index - 1, "down: frames dropped");
+          if (this.slowSeconds >= 3) return this.select(this.index - 1, `down: ${stats.fps.toFixed(1)} fps drawn`);
+          if (late) return this.select(this.index - 1, `down: delay ${stats.lastDelay.toFixed(0)} ms`);
+          this.cleanSeconds = (stats.fps ?? 0) >= 0.97 * this.fps ? this.cleanSeconds + 1 : 0;
+          const next = this.ladder[this.index + 1];
+          if (!next || (this.failedUntil.get(this.index + 1) ?? 0) > now) return;
+          // Up after 10 s clean when the probe says the next step fits; after
+          // 20 s clean anyway (the probe runs once and can read low), trying it.
+          if (this.cleanSeconds >= 10 && next.meanMbps <= 0.7 * this.linkMbps)
+            this.select(this.index + 1, "up: 10 s clean");
+          else if (this.cleanSeconds >= 20) this.select(this.index + 1, "up: trying after 20 s clean");
+        },
+      };
+      window.__abr = abr;
+      // The buttons: a manual step holds (the controller stops) until A.
+      const steps = document.getElementById("steps");
+      const autoButton = document.getElementById("auto");
+      const manual = (on) => {
+        abr.manual = on;
+        autoButton.classList.toggle("on", !on);
+      };
+      document.getElementById("down").onclick = () => {
+        manual(true);
+        abr.select(abr.index - 1, "manual");
+      };
+      document.getElementById("up").onclick = () => {
+        manual(true);
+        abr.select(abr.index + 1, "manual");
+      };
+      autoButton.onclick = () => {
+        manual(false);
+        abr.reason = "automatic";
+        abr.cleanSeconds = 0;
+      };
+      const showSteps = setInterval(() => {
+        if (abr.ladder.length > 1) {
+          steps.style.display = "flex";
+          clearInterval(showSteps);
+        }
+      }, 500);
+      setInterval(() => abr.tick(), 1000);
+      ws.onmessage = (e) => {
+        if (typeof e.data === "string") {
+          const m = JSON.parse(e.data);
+          if (m.t === "bwdone") {
+            abr.probed((probe.bytes * 8) / ((performance.now() - probe.start) / 1000) / 1e6);
+            probe.active = false;
+            return;
+          }
+          if (m.t === "drop") {
+            abr.dropped();
+            return;
+          }
+          if (m.t === "pong") {
+            const now = Date.now();
+            const rtt = now - m.c;
+            // Keep the offset from the fastest round trip (NTP's minimum filter).
+            if (rtt <= bestRtt * 1.5) {
+              if (rtt < bestRtt) bestRtt = rtt;
+              clockOffset = m.s - (m.c + rtt / 2);
+            }
+          }
+          return;
+        }
+        if (probe.active && e.data.byteLength === 1 << 20) {
+          probe.bytes += e.data.byteLength;
+          return;
+        }
+        // The server puts its receive time (f64 ms) before each record.
+        const all = new Uint8Array(e.data);
+        const record = all.subarray(8);
+        const v = new DataView(e.data, 8);
+        const type = v.getUint16(4, true);
+        if (type === 2) {
+          readAnc(record);
+          return;
+        }
+        if (!decoder) {
+          if (type !== 1) return;
+          // The manifest: size the buffer by the largest rendition.
+          const json = JSON.parse(new TextDecoder().decode(record.subarray(32, 32 + v.getUint32(28, true))));
+          makeDecoder(AthvDecoder.capacityOf(json));
+          decoder.setManifest(json, rendition ?? json.renditions[0].id);
+          antialias(decoder.rendition.antialiased !== false);
+          abr.start(json);
+          return;
+        }
+        decoder.push(record);
+      };
+      setInterval(() => {
+        if (ws.readyState === 1)
+          ws.send(JSON.stringify({ t: "stats", fps: stats.fps?.toFixed(1), delay: Math.round(stats.lastDelay),
+            decode: decoder?.stats.decodeMs.toFixed(1), copy: decoder?.stats.copyMs.toFixed(1),
+            inflate: decoder?.stats.inflateMs.toFixed(1), frame: decoder?.stats.frameMs.toFixed(0) }));
+      }, 5000);
+    }
+
+    // ?diag=1: every 2 s read back 4096 decoded splats (spread over the
+    // frame) and show their opacity and log-scale ranges, NaNs included.
+    const diag = { text: "" };
+    if (params.get("diag") === "1") {
+      const halfToFloat = (h) => {
+        const s = h & 0x8000 ? -1 : 1;
+        const e = (h >> 10) & 31;
+        const m = h & 1023;
+        if (e === 0) return s * m * 2 ** -24;
+        if (e === 31) return m ? Number.NaN : s * Number.POSITIVE_INFINITY;
+        return s * (1 + m / 1024) * 2 ** (e - 15);
+      };
+      setInterval(async () => {
+        if (!decoder?.drawnCount) return;
+        const dev = splats.device;
+        const n = 4096;
+        const stride = Math.max(1, Math.floor(decoder.drawnCount / n));
+        const read = dev.createBuffer({ size: n * 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const enc = dev.createCommandEncoder();
+        for (let k = 0; k < n; k++) enc.copyBufferToBuffer(decoder.buffer, k * stride * 32, read, k * 32, 32);
+        dev.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const w = new Uint32Array(read.getMappedRange());
+        const op = [];
+        const ln = [];
+        let nan = 0;
+        for (let k = 0; k < n; k++) {
+          const o = halfToFloat(w[8 * k + 3] & 0xffff);
+          const l = [halfToFloat(w[8 * k + 5] >>> 16), halfToFloat(w[8 * k + 6] & 0xffff), halfToFloat(w[8 * k + 6] >>> 16)];
+          if (!Number.isFinite(o) || l.some((x) => !Number.isFinite(x))) nan++;
+          op.push(o);
+          ln.push(Math.max(...l));
+        }
+        read.destroy();
+        op.sort((a, b) => a - b);
+        ln.sort((a, b) => a - b);
+        const q = (a, f) => a[Math.floor(f * (a.length - 1))].toFixed(3);
+        diag.text = `\ndiag opacity ${q(op, 0)}/${q(op, 0.5)}/${q(op, 1)} · ln scale max p50 ${q(ln, 0.5)} p99 ${q(ln, 0.99)} max ${q(ln, 1)} · bad ${nan}`;
+      }, 2000);
+    }
+
+    // ?slow=N: a test hook, the main thread held N ms a drawn frame (a draw
+    // that falls behind the stream).
+    const slowMs = Number(params.get("slow") ?? 0);
+    renderer.setAnimationLoop(() => {
+      if (slowMs > 0) for (const end = performance.now() + slowMs; performance.now() < end; );
+      controls.update();
+      renderer.setRenderTarget(target);
+      renderer.render(scene, camera);
+      if (env.enabled && envState.background) {
+        // Render space -> the map's directions: (holder * toWorld)^T.
+        holder.updateMatrixWorld();
+        // A listed map stands upright in what is drawn whatever the stream's
+        // space: its +Y is three's up, turned by its yaw about it. (Through
+        // the holder, as before, a medium's y-up or z-up space -- the holder
+        // not turned by pi -- showed it upside down.) For a 3DGS stream the
+        // two are the same matrix: holder (pi about x) * uprightToWorld.
+        let toRender;
+        if (envState.yaw != null) {
+          const a = (envState.yaw * Math.PI) / 180;
+          const c = Math.cos(a);
+          const s = Math.sin(a);
+          toRender = new THREE.Matrix3().set(c, 0, s, 0, 1, 0, -s, 0, c);
+        } else {
+          const t = envState.toWorld;
+          toRender = new THREE.Matrix3().set(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8])
+            .premultiply(new THREE.Matrix3().setFromMatrix4(holder.matrixWorld));
+        }
+        // Rows of toRender^T are its columns: three's column-major elements.
+        const rows = Array.from(toRender.elements);
+        const invViewProj = new THREE.Matrix4().multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse);
+        const gpuTex = renderer.backend.get(target.texture).texture;
+        const encoder = splats.device.createCommandEncoder({ label: "athv env" });
+        env.draw(encoder, gpuTex.createView(), invViewProj.elements, rows, envState.gain);
+        splats.device.queue.submit([encoder.finish()]);
+      }
+      relightSplats();
+      if (source) splats.render(camera, target);
+      renderer.setRenderTarget(null);
+      output.render(renderer);
+      const now = performance.now();
+      const dt = now - stats.t0;
+      if (dt > 1000 && decoder) {
+        const s = decoder.stats;
+        stats.fps = (stats.drawn * 1000) / dt;
+        const mbit = ((s.bytes - stats.bytes0) * 8) / dt / 1000;
+        const recs = ((s.records - stats.records0) * 1000) / dt;
+        info.textContent =
+          `athv ${mode} · ${decoder.codec ?? "…"} · ${(decoder.drawnCount ?? 0).toLocaleString()} gaussians · SH ${decoder.numSh}${relit.on ? ` · relit (${relight.source === "map" ? "map" : "neutral dome"})` : ""}${decoder.header?.chroma ? " · chroma" : ""}${decoder.header?.stableOrder ? ` · stable order, ease ${decoder.emaKeep}${decoder.header?.geometry ? ", exact geometry" : `, geometry ${decoder.geoGain}`}` : ""}\n` +
+          `${stats.fps.toFixed(1)} frames/s drawn · ${recs.toFixed(0)} records/s · ${mbit.toFixed(1)} Mbit/s\n` +
+          `picture: decode ${s.decodeMs.toFixed(1)} · copy ${s.copyMs.toFixed(1)} · inflate ${s.inflateMs.toFixed(1)} ms\n` +
+          `frame in→splats ${s.frameMs.toFixed(0)} ms · queue ${decoder.decoder?.decodeQueueSize ?? 0} (max ${s.queueMax}) · in flight ${decoder.pending.size} (max ${s.inFlightMax}) · open frames ${s.openFrames} (max ${s.openMax}) · dropped ${s.dropped}` +
+          `\nplanes ${s.format ?? "-"} ${s.fullRange === false ? "video range (expanded)" : s.fullRange ? "full range (exact)" : "-"}` +
+          (mode === "live" ? `\ndelay ${Number.isFinite(stats.lastDelay) ? stats.lastDelay.toFixed(0) : "-"} ms (rtt ${bestRtt} ms)` : "") +
+          (mode === "ladder"
+            ? `\nplaying ${window.__abr.ladder[window.__ladder.playing]?.label ?? "-"} · next ${window.__abr.ladder[window.__abr.index].label} (${window.__abr.ladder[window.__abr.index].mbps.toFixed(0)} Mbit/s) · ${window.__abr.manual ? "fixed" : window.__abr.reason}` +
+              `\nbuffer ${window.__ladder.buffered().toFixed(1)} s · throughput ${window.__ladder.throughput.toFixed(0)} Mbit/s (last ${window.__ladder.lastMbps.toFixed(0)}${Number.isFinite(window.__ladder.maxMbps) ? `, cap ${window.__ladder.maxMbps}` : ""}) · switches ${window.__ladder.switches.length} · stalls ${window.__ladder.stalls}` +
+              (decoder.stats.failures ? ` · decoder failures ${decoder.stats.failures}` : "") +
+              (window.__ladder.notice ? `\n${window.__ladder.notice}` : "")
+            : window.__abr?.index >= 0
+            ? `\nrendition ${window.__abr.ladder[window.__abr.index].id} (${window.__abr.index + 1}/${window.__abr.ladder.length}, ${window.__abr.ladder[window.__abr.index].meanMbps} Mbit/s) · ${window.__abr.reason}`
+            : "") +
+          diag.text;
+        stats.drawn = 0;
+        stats.bytes0 = s.bytes;
+        stats.records0 = s.records;
+        stats.t0 = now;
+        window.__sparkFrames = (window.__sparkFrames ?? 0) + 1;
+      }
+    });
+  </script>
+</body>
+
+</html>

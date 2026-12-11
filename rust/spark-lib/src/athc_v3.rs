@@ -24,6 +24,29 @@ use crate::athc::{
 pub const ATH3_MAGIC: u32 = u32::from_le_bytes(*b"ATH3");
 pub const V3_VERSION: u32 = 3;
 pub const V3_HEADER_BYTES: usize = 160;
+/// A compact file's constants (thread DF), 16 bytes at header byte 208 when
+/// the section table starts at 224 or later: "CNST", the cloud's refractive
+/// index (f32, 0: none), 2 x 0. Older readers find the section table where
+/// the header says and skip them.
+pub const CONSTANTS_MAGIC: u32 = u32::from_le_bytes(*b"CNST");
+pub const CONSTANTS_AT: usize = V3_HEADER_BYTES + 48;
+
+/// A v3 file's constants (`CONSTANTS_MAGIC`), from its first bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct V3Constants {
+    pub ior: f32,
+}
+
+/// The constants of a v3 file (`bytes`: at least its header), or None.
+pub fn v3_constants(bytes: &[u8]) -> Option<V3Constants> {
+    if u32_at(bytes, 0).ok()? != ATH3_MAGIC || (u64_at(bytes, 112).ok()? as usize) < CONSTANTS_AT + 16 {
+        return None;
+    }
+    if u32_at(bytes, CONSTANTS_AT).ok()? != CONSTANTS_MAGIC {
+        return None;
+    }
+    Some(V3Constants { ior: f32::from_bits(u32_at(bytes, CONSTANTS_AT + 4).ok()?) })
+}
 pub const SECTION_ENTRY_BYTES: usize = 32;
 pub const BLOCK_ENTRY_HEAD: usize = 32;
 pub const BLOCK_ENTRY_PER_SECTION: usize = 16;
@@ -946,7 +969,7 @@ fn write_v3_impl(
         if pages.is_none() {
             bail!(".athc v3: the compact tier is a paged tree's");
         }
-        if c.pages.len() != file.chunks.len() || c.pages.iter().zip(&file.chunks).any(|(p, b)| !c.runs && p.len() != b.n * crate::athc_compact::NODE_BYTES) {
+        if c.pages.len() != file.chunks.len() || c.pages.iter().zip(&file.chunks).any(|(p, b)| !c.runs && p.len() != b.n * crate::athc_compact::node_bytes(c.tables.skinned)) {
             bail!(".athc v3: the compact tier's pages do not match the tree's");
         }
     }
@@ -1072,7 +1095,7 @@ fn write_v3_impl(
             tier: 4,
             encoding: if c.runs { ENCODING_COMPACT_RUNS } else { ENCODING_V2_WORDS },
             compression: if c.runs { COMPRESSION_NONE } else { compression },
-            words: (crate::athc_compact::NODE_BYTES / 4) as u32,
+            words: (crate::athc_compact::node_bytes(c.tables.skinned) / 4) as u32,
         });
     }
     let blocks: Vec<(u32, u32, u32, &AthcBlock)> = v2
@@ -1102,7 +1125,10 @@ fn write_v3_impl(
     let codebook = &file.occlusion_codebook;
     // A paged tree's page table widens it by 16 more: its offset, pages and
     // words a row at 176 (the codebook's 16 bytes then present, 0 without).
-    let header_bytes = if compact.is_some() {
+    let constants = compact.is_some_and(|c| c.ior > 0.0);
+    let header_bytes = if constants {
+        CONSTANTS_AT + 16
+    } else if compact.is_some() {
         V3_HEADER_BYTES + 48
     } else if paged {
         V3_HEADER_BYTES + 32
@@ -1271,6 +1297,10 @@ fn write_v3_impl(
         out.extend_from_slice(&compact_table.to_le_bytes());
         put_words(&mut out, &[compact_blob.len() as u32, crate::athc_compact::TABLE_VERSION]);
     }
+    if let Some(c) = compact.filter(|_| constants) {
+        out.resize(CONSTANTS_AT, 0);
+        put_words(&mut out, &[CONSTANTS_MAGIC, c.ior.to_bits(), 0, 0]);
+    }
     out.resize(header_bytes, 0);
     for s in &sections {
         // OCCL: the bytes an index needs (entry + 1, 0 none: two with 256
@@ -1412,7 +1442,7 @@ pub fn parse_v3(bytes: &[u8]) -> Result<V3Layout> {
     let compact_section = sections.iter().position(|s| s.id == SectionId::Compact);
     if let Some(k) = compact_section {
         let s = &sections[k];
-        if k + 1 != sections.len() || s.tier != 4 || !(s.words as usize * 4 == crate::athc_compact::NODE_BYTES || s.words as usize * 4 == crate::athc_compact::NODE_BYTES_V2 || s.words as usize * 4 == crate::athc_compact::V1_NODE_BYTES) || !(s.encoding == 0 || s.encoding == ENCODING_COMPACT_RUNS) {
+        if k + 1 != sections.len() || s.tier != 4 || !(s.words as usize * 4 == crate::athc_compact::NODE_BYTES || s.words as usize * 4 == crate::athc_compact::NODE_BYTES_SKINNED || s.words as usize * 4 == crate::athc_compact::NODE_BYTES_V2 || s.words as usize * 4 == crate::athc_compact::V1_NODE_BYTES) || !(s.encoding == 0 || s.encoding == ENCODING_COMPACT_RUNS) {
             bail!(".athc v3: a compact section of {} words, tier {}, encoding {}, not last", s.words, s.tier, s.encoding);
         }
     }

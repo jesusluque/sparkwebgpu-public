@@ -140,6 +140,8 @@ interface SkinState {
   ids: { influences: number; gradients: number; normals: number };
   copied: boolean;
   posedKey: string;
+  /** The pose before this frame's, kept with motion vectors (TAA). */
+  prev?: GPUBuffer;
 }
 
 export function atheneaSkinPlugin(
@@ -331,6 +333,26 @@ export function atheneaSkinPlugin(
                 mesh.source.src.size,
               );
               s.copied = true;
+            }
+            if (r.motion) {
+              // The pose drawn last, for the splats' motion (TAA): the
+              // renderer's motion_prev reads it this frame.
+              if (!s.prev || s.prev.size !== mesh.source.src.size) {
+                s.prev?.destroy();
+                s.prev = createStorage(
+                  device,
+                  mesh.source.src.size,
+                  "skin previous pose",
+                );
+              }
+              encoder.copyBufferToBuffer(
+                mesh.source.src,
+                0,
+                s.prev,
+                0,
+                mesh.source.src.size,
+              );
+              mesh.motionPrevSource = s.prev;
             }
             device.queue.writeBuffer(s.xforms, 0, rows);
             work.push({ mesh, s });

@@ -694,6 +694,7 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
             Some([s.normals[i * 3], s.normals[i * 3 + 1], s.normals[i * 3 + 2]])
         };
         let curv_in = if curvature { Some([s.curvature[i * 3], s.curvature[i * 3 + 1], s.curvature[i * 3 + 2]]) } else { None };
+        let q_was = q_in;
         let (q_in, sc, curv_in) = match normal_third(q_in, sc, normal_in, curv_in) {
             Some((q, sc, k)) => {
                 turned += 1;
@@ -701,6 +702,9 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
             }
             None => (q_in, sc, curv_in),
         };
+        // A zonal transfer's lobes and its shadow bits are in the gaussian's
+        // own frame (thread DD): turned with it.
+        let zonal_turn = (zonal && q_was != q_in).then_some((q_was, q_in));
         // A scale of exactly 0 is a surfel's flat axis (2DGS): kept as the
         // most negative half, which exp() decodes back to 0.
         let ls = sc.map(|v| if v == 0.0 { SURFEL_LN } else { v.max(1e-30).ln() });
@@ -793,9 +797,13 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
             b.normals.push(pack_normal(normalize3(nv)));
         }
         if zonal {
+            let mut z: [f32; 10] = s.transfer_zonal[i * 10..i * 10 + 10].try_into().unwrap();
+            if let Some((from, to)) = zonal_turn {
+                turn_zonal_lobes(from, to, &mut z);
+            }
             for w in 0..5 {
-                let lo16 = f16_bits(half_safe(s.transfer_zonal[i * 10 + 2 * w])) & 0xffff;
-                let hi16 = f16_bits(half_safe(s.transfer_zonal[i * 10 + 2 * w + 1])) & 0xffff;
+                let lo16 = f16_bits(half_safe(z[2 * w])) & 0xffff;
+                let hi16 = f16_bits(half_safe(z[2 * w + 1])) & 0xffff;
                 b.transfer.push((hi16 << 16) | lo16);
             }
         } else if transfer_count > 0 {
@@ -814,8 +822,13 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
             }
         }
         if shadow_words > 0 {
-            b.shadow_bits
-                .extend_from_slice(&s.shadow_bits[i * shadow_words..(i + 1) * shadow_words]);
+            match zonal_turn {
+                Some((from, to)) if shadow_words == 2 => {
+                    let bits = turn_frame_bits(from, to, [s.shadow_bits[i * 2], s.shadow_bits[i * 2 + 1]]);
+                    b.shadow_bits.extend_from_slice(&bits);
+                }
+                _ => b.shadow_bits.extend_from_slice(&s.shadow_bits[i * shadow_words..(i + 1) * shadow_words]),
+            }
         }
         if k_skin > 0 {
             let (words, bad) = crate::athc_skin::pack_gaussian(
@@ -847,7 +860,7 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
     if turned > 0 {
         eprintln!(
             "{turned} gaussians turned so their normal is the third axis{}",
-            if zonal { " (warning: their transferZonal lobes are not turned)" } else { "" }
+            if zonal { " (their transferZonal lobes and shadow bits turned with them)" } else { "" }
         );
     }
     Ok((
@@ -878,6 +891,48 @@ pub fn pack_streams_kept(s: &CloudStreams, o: &BuildOptions) -> Result<(PackedCl
 /// research/surfels-a.md). A surfel's flat axis is put third; else the axis
 /// nearest the normal, or without one the thinnest. `None` when the
 /// gaussian already is so.
+/// A direction in the frame of quaternion `from` as one in the frame of `to`.
+fn reframe(from: [f32; 4], to: [f32; 4], d: [f32; 3]) -> [f32; 3] {
+    use glam::{Quat, Vec3};
+    let a = Quat::from_xyzw(from[0], from[1], from[2], from[3]).normalize();
+    let b = Quat::from_xyzw(to[0], to[1], to[2], to[3]).normalize();
+    (b.inverse() * (a * Vec3::from_array(d))).to_array()
+}
+
+/// A zonal transfer's two lobes (octahedral axis, then z0..z2) carried from
+/// the frame of `from` to that of `to` (the same gaussian turned).
+pub fn turn_zonal_lobes(from: [f32; 4], to: [f32; 4], z: &mut [f32; 10]) {
+    for l in 0..2 {
+        let o = 5 * l;
+        if z[o + 2] == 0.0 && z[o + 3] == 0.0 && z[o + 4] == 0.0 {
+            continue;
+        }
+        let e = oct_encode(reframe(from, to, oct_decode([z[o], z[o + 1]])));
+        z[o] = e[0];
+        z[o + 1] = e[1];
+    }
+}
+
+/// Sixty-four shadow bits (8 x 8 octahedral cells, bit y * 8 + x) laid out
+/// in the frame of `from`, read again in the frame of `to`: each new cell
+/// takes the old cell its centre falls in.
+pub fn turn_frame_bits(from: [f32; 4], to: [f32; 4], bits: [u32; 2]) -> [u32; 2] {
+    let mut out = [0u32; 2];
+    for y in 0..8 {
+        for x in 0..8 {
+            let d = oct_decode([(x as f32 + 0.5) / 8.0, (y as f32 + 0.5) / 8.0]);
+            let e = oct_encode(reframe(to, from, d));
+            let (ox, oy) = (((e[0] * 8.0) as i32).clamp(0, 7) as usize, ((e[1] * 8.0) as i32).clamp(0, 7) as usize);
+            let at = oy * 8 + ox;
+            if (bits[at / 32] >> (at % 32)) & 1 != 0 {
+                let k = y * 8 + x;
+                out[k / 32] |= 1 << (k % 32);
+            }
+        }
+    }
+    out
+}
+
 pub fn normal_third(
     q: [f32; 4],
     sc: [f32; 3],

@@ -22,7 +22,8 @@
       "examples/**/pkg",
       "test-results",
       "playwright-report",
-      "src/webgpu/generated"
+      "src/webgpu/generated",
+      "coverage"
     ]
   },
   "formatter": {

@@ -208,7 +208,7 @@ the relight's, generate binds 8 storage buffers.
 
 ```js
 import { atheneaRelightPlugin, atheneaLightsPlugin, atheneaOutputPlugin,
-         athcCloudHash, decodeAthl } from "@sparkjsdev/spark/webgpu";
+         athcCloudHash, decodeAthl } from "sparkwebgpu/webgpu";
 
 const lights = atheneaLightsPlugin({ sidecar: usdaText });
 lights.setLights(car, await decodeAthl(athlBytes), { cloudHash: athcCloudHash(athcFirst4k) });

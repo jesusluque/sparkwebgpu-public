@@ -24,6 +24,11 @@ import { toHalf } from "../../utils";
 import type { GpuProfiler } from "../GpuProfiler";
 import { GpuSorter } from "../GpuSorter";
 import { KernelRegistry } from "../KernelRegistry";
+import {
+  MOTION_BLEND,
+  MOTION_FORMAT,
+  type MotionVectors,
+} from "../MotionVectors";
 import compactModule from "../generated/athenea_adapter/compact";
 import { atheneaAdapterCompact as K } from "../generated/constants";
 import { createReadback, createStorage, readAndDestroy } from "../gpuBuffers";
@@ -76,6 +81,15 @@ export interface CompactInput {
    * weight q8 = round(q4 x 127 / 7) and stored as q4).
    */
   weightBits?: 8 | 4;
+  /**
+   * A zonal transfer (thread DD, a skinned cloud's): athenea's two lobes,
+   * 10 halves (5 words) a splat; shadowBits is then 2 words a splat (the
+   * lobes' frame). q8 and the basis are not read (clusters 0).
+   */
+  transferZonal?: Uint32Array | null;
+  /** The skin (thread DD): `skinStride` words a splat, its first 4 athenea's packed influences. */
+  skin?: Uint32Array | null;
+  skinStride?: number;
 }
 
 /** Where each plane and table starts (words) and how wide (bytes a gaussian). */
@@ -90,6 +104,10 @@ export interface CompactLayout {
   curvature: boolean;
   normalBits: number;
   weightBits: number;
+  /** kCompactZonal (thread DD): the lobes' z0, z1, z2 scales; null: a TX cloud. */
+  zonal?: [number, number, number] | null;
+  /** kCompactSkinned: the skin plane (words.skin). */
+  skinned?: boolean;
   words: Record<string, number>;
   /** Bytes by category: per-gaussian planes and the tables. */
   bytes: Record<string, number>;
@@ -294,6 +312,126 @@ class PlaneWriter {
 }
 
 /**
+ * A zonal transfer's ten values in three words (rust athc_compact
+ * encode_zonal, compact.slang zonalOf): the axes 10 + 10 bits a lobe, z0 10
+ * bits in [0, scale0], z1 and z2 9 bits signed.
+ */
+export function encodeZonal(
+  v: ArrayLike<number>,
+  scale: ArrayLike<number>,
+): [number, number, number] {
+  const w = [0, 0, 0];
+  const put = (at: number, width: number, q: number) => {
+    const m = (q & ((1 << width) - 1)) >>> 0;
+    for (let b = 0; b < width; b++) {
+      if ((m >>> b) & 1) {
+        const k = at + b;
+        w[k >> 5] = (w[k >> 5] | (1 << (k & 31))) >>> 0;
+      }
+    }
+  };
+  const clamp = (x: number, lo: number, hi: number) =>
+    Math.min(Math.max(x, lo), hi);
+  for (let l = 0; l < 2; l++) {
+    for (let a = 0; a < 2; a++)
+      put(20 * l + 10 * a, 10, Math.round(clamp(v[5 * l + a], 0, 1) * 1023));
+    put(
+      40 + 10 * l,
+      10,
+      Math.round(clamp(v[5 * l + 2] / scale[0], 0, 1) * 1023),
+    );
+    for (let b = 1; b < 3; b++)
+      put(
+        60 + 18 * (b - 1) + 9 * l,
+        9,
+        Math.round(clamp(v[5 * l + 2 + b] / scale[b], -1, 1) * 255),
+      );
+  }
+  return [w[0], w[1], w[2]];
+}
+
+/**
+ * A splat's skin (athenea's packed influences: joint u16 | weight unorm16,
+ * then its gradient words, two halves each) as the skin plane's four words
+ * (rust athc_compact encode_skin): four joints of 10 bits, three weights of
+ * 8 by their running sum (the fourth is 255 less them), the six gradients
+ * as s8 over the scale 2^((code - 128) / 8) (byte 14). Nothing carries it:
+ * every joint 1023.
+ */
+export function encodeSkin(
+  influences: ArrayLike<number>,
+  gradients: ArrayLike<number> = [],
+): [number, number, number, number] {
+  const none = K.kCompactSkinNoJoint;
+  const iw: [number, number][] = [];
+  let total = 0;
+  for (let k = 0; k < 4; k++) {
+    const word = (k < influences.length ? influences[k] : 0) >>> 0;
+    const j = word & 0xffff;
+    const v = (word >>> 16) / 65535;
+    if (j >= none) {
+      if (v > 0) throw new Error(`compact skin: joint ${j} (10 bits)`);
+      iw.push([none, 0]);
+      continue;
+    }
+    iw.push([j, v]);
+    total += v;
+  }
+  let lo = 0;
+  let hi = 0;
+  const setId = (k: number, j: number) => {
+    const at = 10 * k;
+    if (at + 10 <= 32) lo |= j << at;
+    else if (at >= 32) hi |= j << (at - 32);
+    else {
+      lo |= (j << at) >>> 0;
+      hi |= j >>> (32 - at);
+    }
+  };
+  if (!(total > 1e-5)) {
+    for (let k = 0; k < 4; k++) setId(k, none);
+  } else {
+    let run = 0;
+    let given = 0;
+    for (let k = 0; k < 4; k++) {
+      const [j, v] = iw[k];
+      setId(k, j);
+      run += v / total;
+      const upto = k === 3 ? 255 : Math.min(Math.round(run * 255), 255);
+      const q = Math.max(upto - given, 0);
+      given += q;
+      if (k < 3) hi |= q << (8 + 8 * k);
+    }
+  }
+  const g = new Float64Array(6);
+  for (let k = 0; k < 3 && k < gradients.length; k++) {
+    const w = gradients[k] >>> 0;
+    const a = halfToFloat(w & 0xffff);
+    const b = halfToFloat(w >>> 16);
+    g[2 * k] = Number.isFinite(a) ? a : 0;
+    g[2 * k + 1] = Number.isFinite(b) ? b : 0;
+  }
+  let m = 0;
+  for (const v of g) m = Math.max(m, Math.abs(v));
+  let w2 = 0;
+  let w3 = 0;
+  if (m > 0) {
+    const code = Math.min(
+      Math.max(Math.ceil(Math.fround(Math.log2(m)) * 8) + 128, 1),
+      255,
+    );
+    const scale = 2 ** ((code - 128) / 8);
+    const q = [...g].map(
+      (v) =>
+        Math.min(Math.max(Math.round((v / scale) * 127), -127), 127) & 0xff,
+    );
+    w2 = (q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24)) >>> 0;
+    w3 = (q[4] | (q[5] << 8) | (code << 16)) >>> 0;
+  }
+  return [lo >>> 0, hi >>> 0, w2, w3];
+}
+
+/**
  * The compact buffer of a relit TX cloud (compact.slang's head): planes per
  * gaussian, then the chunk ranges, the pieces' codebooks, the materials and
  * athenea's basis in f16.
@@ -315,7 +453,17 @@ export function encodeCompact(input: CompactInput): CompactCloud {
   const curvature = new Uint8Array(3 * n);
   const material = new Uint16Array(n);
   const cluster = new Uint8Array(n);
-  const weightBits = input.weightBits ?? 8;
+  const zonalIn = input.transferZonal ?? null;
+  const weightBits = zonalIn ? 4 : (input.weightBits ?? 8);
+  const shadowWords = zonalIn ? 2 : 8;
+  // The shadow masks as 8-word entries (a zonal cloud's 2 words padded).
+  const masks = zonalIn ? new Uint32Array(8 * n) : input.shadowBits;
+  if (zonalIn) {
+    for (let i = 0; i < n; i++) {
+      masks[8 * i] = input.shadowBits[shadowWords * i];
+      masks[8 * i + 1] = input.shadowBits[shadowWords * i + 1];
+    }
+  }
   const weightWords = weightBits === 4 ? 1 : 2;
   const weights = [0, 1, 2].map(() => new Uint32Array(weightWords * n));
   const shadow = new Uint16Array(n);
@@ -456,18 +604,47 @@ export function encodeCompact(input: CompactInput): CompactCloud {
     pieceStart[p] = start;
     const last = Math.min((p + 1) * COMPACT_PIECE, n);
     for (let i = p * COMPACT_PIECE; i < last; i++) {
-      let k = seen.find(input.shadowBits, 8 * i);
+      let k = seen.find(masks, 8 * i);
       if (k < 0) {
         if (seen.size > 0xffff)
           throw new Error("compact: over 65536 masks a piece");
-        k = seen.add(input.shadowBits, 8 * i);
+        k = seen.add(masks, 8 * i);
       }
       shadow[i] = k;
     }
     for (const x of seen.words) codebooks.push(x);
     entries += seen.size;
   }
-  for (let i = 0; i < n; i++) {
+  let zonalScale: [number, number, number] | null = null;
+  if (zonalIn) {
+    zonalScale = [0, 0, 0];
+    const v = new Float32Array(10);
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < 10; k++) {
+        const w = zonalIn[5 * i + (k >> 1)];
+        const x = halfToFloat(k & 1 ? w >>> 16 : w & 0xffff);
+        if (k % 5 >= 2 && Number.isFinite(x))
+          zonalScale[(k % 5) - 2] = Math.max(
+            zonalScale[(k % 5) - 2],
+            Math.abs(x),
+          );
+      }
+    }
+    zonalScale = zonalScale.map((x) => (x > 0 ? x : 1)) as [
+      number,
+      number,
+      number,
+    ];
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < 10; k++) {
+        const w = zonalIn[5 * i + (k >> 1)];
+        v[k] = halfToFloat(k & 1 ? w >>> 16 : w & 0xffff);
+      }
+      const words = encodeZonal(v, zonalScale);
+      for (let b = 0; b < 3; b++) weights[b][i] = words[b];
+    }
+  }
+  for (let i = 0; i < n && !zonalIn; i++) {
     for (let b = 0; b < 3; b++) {
       const w0 = input.q8[7 * i + 2 * b];
       const w1 = input.q8[7 * i + 2 * b + 1];
@@ -504,9 +681,24 @@ export function encodeCompact(input: CompactInput): CompactCloud {
     }
   }
   // athenea's basis in f16.
-  const basisHalves = new Uint16Array(input.clusters * CLUSTER_WORDS * 2);
-  for (let k = 0; k < input.basis.length; k++) {
+  const clusters = zonalIn ? 0 : input.clusters;
+  const basisHalves = new Uint16Array(clusters * CLUSTER_WORDS * 2);
+  for (let k = 0; k < (zonalIn ? 0 : input.basis.length); k++) {
     basisHalves[k] = toHalf(input.basis[k]);
+  }
+  // The skin plane (four words a splat: encodeSkin).
+  const skinPlane = input.skin ? new Uint32Array(4 * n) : null;
+  if (skinPlane && input.skin) {
+    const stride = input.skinStride ?? 4;
+    for (let i = 0; i < n; i++) {
+      skinPlane.set(
+        encodeSkin(
+          input.skin.subarray(stride * i, stride * i + 4),
+          input.skin.subarray(stride * i + 4, stride * (i + 1)),
+        ),
+        4 * i,
+      );
+    }
   }
 
   const w = new PlaneWriter();
@@ -530,6 +722,7 @@ export function encodeCompact(input: CompactInput): CompactCloud {
   w.addWords(weights[2]);
   words.weightsStride = w1 - words.weights;
   words.shadow = w.add(bytes(shadow));
+  if (skinPlane) words.skin = w.addWords(skinPlane);
   const perGaussianWords = w.words;
   words.chunkTable = w.addWords(new Uint32Array(chunkTable.buffer));
   const codebookStart = Math.ceil(w.words / 16) * 16;
@@ -550,11 +743,13 @@ export function encodeCompact(input: CompactInput): CompactCloud {
     pieces,
     materials: materialOf.size,
     codebookEntries: entries,
-    clusters: input.clusters,
+    clusters,
     linear: Boolean(input.linear),
     curvature: hasCurvature,
     normalBits,
     weightBits,
+    zonal: zonalScale,
+    skinned: Boolean(skinPlane),
     words,
     bytes: {
       position: 6 * n,
@@ -771,6 +966,24 @@ export class CompactRelitPath {
   /** Sort slots (drawn splats); default the cloud's count. */
   capacity = 0;
   stats = { projected: 0, frames: 0 };
+  /**
+   * Motion vectors for temporal anti-aliasing (MotionVectors): set, the
+   * draw moves its quads by the frame's jitter (render() takes the camera
+   * unjittered, so the shade's records stay those of a still view) and
+   * blends each splat's motion into motion.texture (compact.slang
+   * atheneaCompactMotion; its compactPreviousCenter is the hook for a
+   * skinned cloud's previous pose).
+   */
+  motion: MotionVectors | null = null;
+  /** The slots' motion (u32, two halves), with motion. */
+  private motionRecords: GPUBuffer | null = null;
+  /** motionRecords hold this frame's motion (a full frame ran). */
+  private motionValid = false;
+  /** The cloud's matrixWorld at the last frame with motion. */
+  private motionMatrix: THREE.Matrix4 | null = null;
+  private motionUniform: GPUBuffer | null = null;
+  private motionPipeline: ReflectedRenderPipeline | null = null;
+  private motionPipelineFormat = "";
   private data: GPUBuffer | null = null;
   private frame: GPUBuffer;
   private drawUniform: GPUBuffer;
@@ -912,23 +1125,11 @@ export class CompactRelitPath {
       ...options,
       frame: options.frame ?? null,
     };
-    // The sky is prepared in the stage: its frame is the world-to-stage turn
-    // (the frame's inverse, as the relight plugin's stageTurn), not the
-    // frame itself.
-    let stageTurn: THREE.Matrix4 | null = null;
-    if (this.options.frame) {
-      const q = new THREE.Quaternion();
-      this.options.frame
-        .clone()
-        .invert()
-        .decompose(new THREE.Vector3(), q, new THREE.Vector3());
-      stageTurn = new THREE.Matrix4().makeRotationFromQuaternion(q);
-    }
     this.sky.set({
       image: options.hdri ?? null,
       rotation: this.options.rotation,
       intensity: this.options.intensity,
-      frame: stageTurn,
+      frame: stageTurnOf(this.options.frame),
     });
     this.frame = createStorage(device, 16, "compact frame");
     const bytes = UniformWriter.for(compactModule, "compactParams").data
@@ -943,6 +1144,16 @@ export class CompactRelitPath {
   /** The dome (as AtheneaSky.set); the projections follow. */
   setSky(o: Parameters<AtheneaSky["set"]>[0]) {
     this.sky.set(o);
+  }
+
+  /**
+   * The cloud's stage moved (an animated object; thread DF): the stage the
+   * eye is taken into, and the sky turned into it again (prepared anew), so
+   * a turned object is relit as it was baked.
+   */
+  setFrame(frame: THREE.Matrix4 | null) {
+    this.options.frame = frame?.clone() ?? null;
+    this.sky.set({ frame: stageTurnOf(this.options.frame) });
   }
 
   setCloud(cloud: CompactCloud) {
@@ -979,10 +1190,49 @@ export class CompactRelitPath {
 
   private ownsData = false;
 
+  /**
+   * A skinned cloud's pose (thread DD): the joints' 3 x 4 rows (vectors on
+   * the right, geomBindTransform in them; `compactSkinRows`), 12 floats a
+   * joint, after the projections in the frame buffer; null: the bind pose
+   * (the cloud as stored).
+   */
+  setSkin(rows: Float32Array | null) {
+    this.skinRows = rows;
+    this.skinVersion += 1;
+    const words = rows ? rows.length : 0;
+    if (words > this.skinWords) {
+      // Room for the joints: the draw list moves after them.
+      this.skinWords = words;
+      if (this.cloud) {
+        // The draw list moves after the joints: written again there.
+        const list = this.listCopy;
+        this.afterCloud(this.cloud);
+        if (list) this.setDrawList(list, true);
+      }
+    }
+    this.skinUploaded = false;
+  }
+
+  private skinRows: Float32Array | null = null;
+  private skinWords = 0;
+  private skinVersion = 0;
+  private skinUploaded = false;
+
+  /** Words before the joints in the frame buffer (the projections and the sun). */
+  private get skinBase() {
+    return (
+      (this.cloud?.layout.clusters ?? 0) * K.kCompactProjWords +
+      K.kCompactSunWords
+    );
+  }
+
   private afterCloud(cloud: CompactCloud) {
     const words =
-      cloud.layout.clusters * K.kCompactProjWords + K.kCompactSunWords;
+      cloud.layout.clusters * K.kCompactProjWords +
+      K.kCompactSunWords +
+      this.skinWords;
     this.projWords = words;
+    this.skinUploaded = false;
     this.listCount = -1;
     this.listCopy = null;
     if (this.frame.size < words * 4) {
@@ -991,6 +1241,19 @@ export class CompactRelitPath {
     }
     this.capacity ||= cloud.layout.count;
     this.projectedKey = "";
+  }
+
+  /** The pose into the frame buffer, when it changed. */
+  private uploadSkin() {
+    if (this.skinUploaded || !this.skinRows) return;
+    this.device.queue.writeBuffer(
+      this.frame,
+      this.skinBase * 4,
+      this.skinRows.buffer,
+      this.skinRows.byteOffset,
+      this.skinRows.byteLength,
+    );
+    this.skinUploaded = true;
   }
 
   /**
@@ -1044,8 +1307,9 @@ export class CompactRelitPath {
       this.frame.destroy();
       const words = this.projWords + Math.ceil(indices.length * 1.25) + 64;
       this.frame = createStorage(this.device, words * 4, "compact projections");
-      // The projections went with the old buffer.
+      // The projections (and the pose) went with the old buffer.
       this.projectedKey = "";
+      this.skinUploaded = false;
     }
     if (indices.length > 0) {
       this.device.queue.writeBuffer(
@@ -1086,7 +1350,9 @@ export class CompactRelitPath {
       (o.faint ? K.kCompactFaint : 0) |
       (o.plain ? K.kCompactPlain : 0) |
       (o.cullBacks ? K.kCompactCullBacks : 0) |
-      (o.binByCluster && !o.plain ? K.kCompactBinned : 0) |
+      (o.binByCluster && !o.plain && !l?.zonal ? K.kCompactBinned : 0) |
+      (l?.zonal ? K.kCompactZonal : 0) |
+      (l?.skinned && this.skinRows ? K.kCompactSkinned : 0) |
       (o.stableOrder ? K.kCompactStableOrder : 0) |
       (o.coatFold ? K.kCompactCoatFold : 0) |
       (o.polishField ? K.kCompactPolishField : 0) |
@@ -1179,6 +1445,11 @@ export class CompactRelitPath {
       sharpFlatTexels: o.sharpFlatTexels,
       reflectMinPx: o.reflectMinPx,
       reflectSubTerms: o.reflectSubTerms,
+      skin: W.skin ?? 0,
+      skinXforms: this.skinBase,
+      joints: this.skinRows ? this.skinRows.length / 12 : 0,
+      skinPad: 0,
+      zonalScale: [...(cloud.layout.zonal ?? [1, 1, 1]), 0],
       sheetFade: o.sheetFade,
       row0: row(0),
       row1: row(1),
@@ -1263,7 +1534,8 @@ export class CompactRelitPath {
       timestampWrites: profiler?.timestampWrites("compact.project"),
     });
     this.registry.get(compactModule, "atheneaCompactProject").dispatch(pass, {
-      grid: [(this.cloud as CompactCloud).layout.clusters],
+      // At least a thread: the first writes the sun (a zonal cloud has no clusters).
+      grid: [Math.max((this.cloud as CompactCloud).layout.clusters, 1)],
       buffers: this.buffers(),
       bindings: { envAtlas: this.envAtlasFor(encoder, params).view },
       uniforms: params.data,
@@ -1319,10 +1591,11 @@ export class CompactRelitPath {
     // and keep (thread CN: a fresh path's highlights came out ~10-20 % off).
     this.prepareSky();
     const params = this.params(camera, width, height);
+    this.uploadSkin();
     this.shareEnv(params);
     // Nothing moved and the light is the same: the records in the sort's
     // buffers are this frame's, and only the draw runs.
-    const key = `${new Uint32Array(params.data).join()}|${this.sky.version}|${this.projectedKey}|${this.capacity}|${this.listVersion}`;
+    const key = `${new Uint32Array(params.data).join()}|${this.sky.version}|${this.projectedKey}|${this.capacity}|${this.listVersion}|${this.skinVersion}`;
     if (this.listed === 0) {
       // Nothing listed: the target is only cleared (or left).
       if (o.clear) {
@@ -1340,11 +1613,13 @@ export class CompactRelitPath {
     const still =
       key === this.frameKey && !this.sky.dirty && this.projectedKey !== "";
     if (still && this.pipeline && this.pipelineFormat === format) {
+      // Nothing moved: no motion (the cloud is where it was drawn).
+      this.motionValid = false;
       this.draw(encoder, view, format, params, o.clear ?? null, profiler);
       return;
     }
     this.prepareLight(encoder, params, profiler);
-    this.frameKey = `${new Uint32Array(params.data).join()}|${this.sky.version}|${this.projectedKey}|${this.capacity}|${this.listVersion}`;
+    this.frameKey = `${new Uint32Array(params.data).join()}|${this.sky.version}|${this.projectedKey}|${this.capacity}|${this.listVersion}|${this.skinVersion}`;
     const { keys, vals } = this.sorter.keyInput(this.capacity);
     this.device.queue.writeBuffer(
       this.sorter.drawArgs,
@@ -1431,6 +1706,8 @@ export class CompactRelitPath {
         );
       pass.end();
     }
+    // Before the shade overwrites rec0's gaussians with their centres.
+    this.encodeMotion(encoder, params, width, height);
     {
       const pass = encoder.beginComputePass({
         label: "compact.shade",
@@ -1461,6 +1738,110 @@ export class CompactRelitPath {
   }
 
   private records: GPUBuffer[] = [];
+
+  // The motion's uniform: the previous camera's clip from the cloud's space
+  // (its previous place), this frame's jitter in px (y down).
+  private motionParams(width: number, height: number, valid: boolean) {
+    const motion = this.motion as MotionVectors;
+    const prevMatrix = this.motionMatrix ?? this.matrixWorld;
+    const prev = new THREE.Matrix4().multiplyMatrices(
+      motion.prevViewProj,
+      prevMatrix,
+    ).elements;
+    const data = UniformWriter.for(compactModule, "compactMotion").setAll({
+      prev0: prev.slice(0, 4),
+      prev1: prev.slice(4, 8),
+      prev2: prev.slice(8, 12),
+      prev3: prev.slice(12, 16),
+      jitterPx: [motion.jitterPx[0], -motion.jitterPx[1]],
+      halfSize: [width / 2, height / 2],
+      valid: valid ? 1 : 0,
+    }).data;
+    if (!this.motionUniform) {
+      this.motionUniform = this.device.createBuffer({
+        label: "compact motion",
+        size: Math.max(256, data.byteLength),
+        usage:
+          GPUBufferUsage.UNIFORM |
+          GPUBufferUsage.COPY_DST |
+          GPUBufferUsage.COPY_SRC,
+      });
+    }
+    this.device.queue.writeBuffer(this.motionUniform, 0, data);
+    return { buffer: this.motionUniform, data };
+  }
+
+  // The slots' motion records, at least `bytes`.
+  private motionRecordsFor(bytes: number): GPUBuffer {
+    const size = Math.max(16, bytes);
+    if (!this.motionRecords || this.motionRecords.size < size) {
+      this.motionRecords?.destroy();
+      this.motionRecords = createStorage(this.device, size, "compact motion");
+    }
+    return this.motionRecords;
+  }
+
+  // A full frame with motion: each sorted slot's motion (atheneaCompactMotion).
+  private encodeMotion(
+    encoder: GPUCommandEncoder,
+    params: UniformWriter,
+    width: number,
+    height: number,
+  ) {
+    const motion = this.motion;
+    if (!motion) {
+      this.motionValid = false;
+      return;
+    }
+    const records = this.motionRecordsFor(this.capacity * 4);
+    const uniform = this.motionParams(width, height, true);
+    const pass = encoder.beginComputePass({ label: "compact.motion" });
+    this.registry.get(compactModule, "atheneaCompactMotion").dispatchIndirect(
+      pass,
+      {
+        buffers: {
+          ...this.buffers(),
+          sortCount: this.sorter.drawArgs,
+          rec0: this.records[0],
+          compactMotionOut: records,
+        },
+        uniforms: { compactParams: params.data, compactMotion: uniform.data },
+      },
+      this.sorter.dispatchArgs,
+    );
+    pass.end();
+    this.motionValid = true;
+    this.motionMatrix ??= new THREE.Matrix4();
+    this.motionMatrix.copy(this.matrixWorld);
+  }
+
+  // The draw with the motion layer as a second target (TAA).
+  private motionDrawPipeline(format: GPUTextureFormat) {
+    if (!this.motionPipeline || this.motionPipelineFormat !== format) {
+      this.motionPipeline = createReflectedRenderPipeline(
+        this.device,
+        compactModule,
+        {
+          vertex: "atheneaCompactVertexMotion",
+          fragment: "atheneaCompactFragmentMotion",
+          targets: [
+            {
+              format,
+              blend: {
+                color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+              },
+            },
+            { format: MOTION_FORMAT, blend: MOTION_BLEND },
+          ],
+          primitive: { topology: "triangle-strip" },
+          label: "compact draw + motion",
+        },
+      );
+      this.motionPipelineFormat = format;
+    }
+    return this.motionPipeline;
+  }
 
   private draw(
     encoder: GPUCommandEncoder,
@@ -1505,7 +1886,9 @@ export class CompactRelitPath {
       ]);
     }
     this.device.queue.writeBuffer(this.drawUniform, 0, params.data);
-    const groups = createBindGroups(this.device, this.pipeline, {
+    const motion = this.motion;
+    const pipeline = motion ? this.motionDrawPipeline(format) : this.pipeline;
+    const groups = createBindGroups(this.device, pipeline, {
       draw0: rec[0],
       draw1: rec[1],
       draw2: rec[2],
@@ -1514,6 +1897,17 @@ export class CompactRelitPath {
       sharpIn: this.sharpRecords ?? this.auxFor(false),
       envAtlas: atlas.view,
       envAtlasSampler: atlas.sampler,
+      ...(motion
+        ? {
+            compactMotion: this.motionParams(
+              motion.width,
+              motion.height,
+              this.motionValid,
+            ).buffer,
+            // Unread while not valid: any buffer of ours binds.
+            compactMotionIn: this.motionRecordsFor(4),
+          }
+        : {}),
     });
     const pass = encoder.beginRenderPass({
       label: "compact.draw",
@@ -1524,10 +1918,11 @@ export class CompactRelitPath {
           clearValue: clear ?? undefined,
           storeOp: "store",
         },
+        ...(motion ? [motion.attachment()] : []),
       ],
       timestampWrites: profiler?.timestampWrites("compact.draw"),
     });
-    pass.setPipeline(this.pipeline.pipeline);
+    pass.setPipeline(pipeline.pipeline);
     groups.forEach((g, i) => pass.setBindGroup(i, g));
     pass.drawIndirect(this.sorter.drawArgs, 0);
     pass.end();
@@ -1545,6 +1940,7 @@ export class CompactRelitPath {
     const encoder = this.device.createCommandEncoder();
     this.prepareSky();
     const params = this.params(camera, width, height);
+    this.uploadSkin();
     this.shareEnv(params);
     this.prepareLight(encoder, params, null);
     const pass = encoder.beginComputePass({ label: "compact.colours" });
@@ -1646,4 +2042,109 @@ export function compactToSource(cloud: CompactCloud, q8: Uint32Array) {
     shadowBits.set(s.cells, 8 * i);
   }
   return { ext0, ext1, normalOct, pbr, lobes, curvature, shadowBits, q8 };
+}
+
+/**
+ * A pose for CompactRelitPath.setSkin (thread DD): the joints' transforms
+ * (`joints x 16`, USD rows, athenea's skinningXforms; skinPlugin.ts
+ * atheneaSkinPose) after the cloud's geomBindTransform (USD rows), as each
+ * joint's 3 x 4 rows with vectors on the right: p' = rows (p, 1).
+ */
+export function compactSkinRows(
+  pose: ArrayLike<number>,
+  geomBind: ArrayLike<number>,
+): Float32Array {
+  const joints = Math.floor(pose.length / 16);
+  const out = new Float32Array(12 * joints);
+  for (let j = 0; j < joints; j++) {
+    const x = 16 * j;
+    for (let r = 0; r < 3; r++) {
+      // Column r of G X: M[i][r] = sum_k G[i][k] X[k][r].
+      for (let i = 0; i < 4; i++) {
+        let m = 0;
+        for (let k = 0; k < 4; k++)
+          m += geomBind[4 * i + k] * pose[x + 4 * k + r];
+        out[12 * j + 4 * r + i] = m;
+      }
+    }
+  }
+  return out;
+}
+
+/** `encodeZonal`'s words back to the ten values (compact.slang zonalOf). */
+export function decodeZonal(
+  w: ArrayLike<number>,
+  scale: ArrayLike<number>,
+): Float32Array {
+  const get = (at: number, width: number) => {
+    let v = 0;
+    for (let b = 0; b < width; b++) {
+      const k = at + b;
+      v |= ((w[k >> 5] >>> (k & 31)) & 1) << b;
+    }
+    return v;
+  };
+  const signed = (at: number) => {
+    const q = get(at, 9);
+    return q >= 256 ? q - 512 : q;
+  };
+  const v = new Float32Array(10);
+  for (let l = 0; l < 2; l++) {
+    v[5 * l] = get(20 * l, 10) / 1023;
+    v[5 * l + 1] = get(20 * l + 10, 10) / 1023;
+    v[5 * l + 2] = (get(40 + 10 * l, 10) / 1023) * scale[0];
+    v[5 * l + 3] = (signed(60 + 9 * l) / 255) * scale[1];
+    v[5 * l + 4] = (signed(78 + 9 * l) / 255) * scale[2];
+  }
+  return v;
+}
+
+/**
+ * `encodeSkin`'s four words back: athenea's packed influences (4 words)
+ * and gradient words (3), as today's skin plugin reads them.
+ */
+export function decodeSkin(w: ArrayLike<number>): {
+  influences: Uint32Array;
+  gradients: Uint32Array;
+} {
+  const lo = w[0] >>> 0;
+  const hi = w[1] >>> 0;
+  const influences = new Uint32Array(4);
+  let given = 0;
+  for (let k = 0; k < 4; k++) {
+    const at = 10 * k;
+    const j =
+      at + 10 <= 32
+        ? (lo >>> at) & 1023
+        : at >= 32
+          ? (hi >>> (at - 32)) & 1023
+          : ((lo >>> at) | (hi << (32 - at))) & 1023;
+    const q = k < 3 ? (hi >>> (8 + 8 * k)) & 255 : Math.max(255 - given, 0);
+    given += q;
+    if (j === K.kCompactSkinNoJoint) continue;
+    // The weight in 65535 steps (q / 255 exactly: 257 q).
+    influences[k] = (j | ((257 * q) << 16)) >>> 0;
+  }
+  const gradients = new Uint32Array(3);
+  const code = (w[3] >>> 16) & 255;
+  if (code > 0) {
+    const scale = 2 ** ((code - 128) / 8);
+    const b = [w[2], w[2] >>> 8, w[2] >>> 16, w[2] >>> 24, w[3], w[3] >>> 8];
+    const v = b.map((x) => ((((x & 0xff) << 24) >> 24) / 127) * scale);
+    for (let k = 0; k < 3; k++)
+      gradients[k] = (toHalf(v[2 * k]) | (toHalf(v[2 * k + 1]) << 16)) >>> 0;
+  }
+  return { influences, gradients };
+}
+
+/**
+ * The sky is prepared in the stage: its frame is the world-to-stage turn
+ * (the frame's inverse, as the relight plugin's stageTurn), not the frame
+ * itself.
+ */
+function stageTurnOf(frame: THREE.Matrix4 | null): THREE.Matrix4 | null {
+  if (!frame) return null;
+  const q = new THREE.Quaternion();
+  frame.clone().invert().decompose(new THREE.Vector3(), q, new THREE.Vector3());
+  return new THREE.Matrix4().makeRotationFromQuaternion(q);
 }

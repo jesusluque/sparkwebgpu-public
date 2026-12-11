@@ -4,7 +4,7 @@ A cloud that athenea baked with a TX transfer (`athenea mesh2splat`, converted t
 
 ```js
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { plugins, atheneaRelightPlugin, atheneaOutputPlugin, splatRequiredLimits } from "@sparkjsdev/spark/webgpu";
+import { plugins, atheneaRelightPlugin, atheneaOutputPlugin, splatRequiredLimits } from "sparkwebgpu/webgpu";
 
 // The relight pass binds ten storage buffers: ask the adapter for them.
 const renderer = new THREE.WebGPURenderer({ requiredLimits: splatRequiredLimits(adapter) });

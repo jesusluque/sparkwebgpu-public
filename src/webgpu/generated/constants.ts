@@ -14,8 +14,6 @@ export const atheneaAdapterCompact = {
   kCompactWorkgroup: 256,
   kCompactRounds: 4,
   kCompactDispatchRow: 16776960,
-  kCompactCentreOffset: 1024,
-  kCompactCentreScale: 16,
   kCompactCurvatureFloor: 0.01,
   kCompactKeyBits: 24,
   kCompactLinear: 1,
@@ -40,7 +38,20 @@ export const atheneaAdapterCompact = {
   kCompactLoadTicks: 32,
   kCompactLoadFadeTicks: 16,
   kCompactNone: 4294967295,
+  kCompactZonal: 16384,
+  kCompactSkinned: 32768,
+  kCompactSkinNoJoint: 1023,
+  kCompactThroughOut: 65536,
+  kCompactDomeTurn: 131072,
+  kCompactDomeShWords: 64,
+  kCompactWeightReach: 0.5,
   kCompactSheetAlpha: 0.1,
+} as const;
+
+/** slang/athenea_adapter/compact_draw.slang */
+export const atheneaAdapterCompactDraw = {
+  kCompactCentreOffset: 1024,
+  kCompactCentreScale: 16,
 } as const;
 
 /** slang/athenea_adapter/cpca.slang */
@@ -142,6 +153,7 @@ export const atheneaAdapterSkin = {
   kSkinRest: 8,
   kSkinDispatchRow: 16776960,
   kEps: 0.00001,
+  kWeightReach: 0.5,
 } as const;
 
 /** slang/core/attrib.slang */
@@ -213,6 +225,9 @@ export const drawSplatShape = {
   FAINT_MIN_BLUR: 0.15,
   DRAW_SURFEL_MASS: 2048,
   DRAW_AA_BOX: 4096,
+  DRAW_ATHENEA: 8192,
+  DRAW_VOLUME: 16384,
+  VOLUME_MAX_TAU: 7.4,
   BOX_GAUSS_SIGMA: 2,
   MARK_ADDITIVE: 15360,
   MARK_SHEET: 16384,
@@ -317,6 +332,14 @@ export const kernelsGenerate = {
   GEN_LOD_INDEX_MASK: 16777215,
   GEN_MARK_ADDITIVE: 15360,
   GEN_MARK_SHEET: 16384,
+} as const;
+
+/** slang/kernels/motion_prev.slang */
+export const kernelsMotionPrev = {
+  MOTION_SRC_EXT: 1,
+  MOTION_USE_LOD: 4,
+  MOTION_LOD_FADE: 65536,
+  MOTION_LOD_INDEX_MASK: 16777215,
 } as const;
 
 /** slang/kernels/sort_radix.slang */

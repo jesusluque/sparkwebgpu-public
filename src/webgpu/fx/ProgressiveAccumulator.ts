@@ -42,7 +42,7 @@ import type * as THREE from "three";
 import accumulateModule from "../generated/fx/accumulate";
 import { type ThreeWebGPURenderer, gpuTexture } from "../threeInternals";
 import { UniformWriter } from "../uniforms";
-import { FxChain } from "./FxChain";
+import { FxChain, type FxFrame } from "./FxChain";
 import { Gpu } from "./Gpu";
 import { TextureBridge } from "./TextureBridge";
 import { type FxBuffer, PIXEL_BYTES, rect } from "./types";
@@ -269,7 +269,7 @@ export class ProgressiveAccumulator {
    * as drawn) in the texture, through the chain when there is one. Submits.
    * After an "idle" begin() nothing was drawn: the mean is shown again.
    */
-  end(texture: GPUTexture) {
+  end(texture: GPUTexture, frame: FxFrame = {}) {
     const f = this.frame;
     this.frame = null;
     if (this.saved && f) {
@@ -291,7 +291,7 @@ export class ProgressiveAccumulator {
       }
     }
     if (mode === "off" || mode === "plain") {
-      if (this.chain) this.chain.apply(texture);
+      if (this.chain) this.chain.apply(texture, {}, frame);
       return;
     }
     const mean = this.meanFor(texture.width, texture.height);
@@ -313,7 +313,7 @@ export class ProgressiveAccumulator {
       this.samples += 1;
     }
     if (this.chain) {
-      this.chain.applyPicture(mean, texture);
+      this.chain.applyPicture(mean, texture, {}, frame);
     } else {
       this.bridge.write(mean, texture);
       this.gpu.flush();
@@ -335,6 +335,7 @@ export class ProgressiveAccumulator {
   endRenderTarget(
     renderer: ThreeWebGPURenderer,
     target: { texture: THREE.Texture },
+    frame: FxFrame = {},
   ) {
     const texture = gpuTexture(renderer, target.texture);
     if (!texture) {
@@ -342,7 +343,7 @@ export class ProgressiveAccumulator {
         "ProgressiveAccumulator: render into the target before end()",
       );
     }
-    this.end(texture);
+    this.end(texture, frame);
   }
 
   // The mean's picture, kept across frames; a new size starts over.

@@ -521,6 +521,31 @@ impl SkinClip {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn widens_spheres_to_hold_every_pose() {
+        // Two leaves (joints 0 and 1) under a merge carried half by each.
+        let centres = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, 0.0]];
+        let own = [0.1, 0.1, 0.2];
+        let parent = [2u32, 2, 2];
+        let mut rho = [0.0, 0.0, 0.6];
+        let w = |j: u32, v: f32| pack_influence(j, (v * 65535.0) as u32);
+        let skin = [w(0, 1.0), 0, w(1, 1.0), 0, w(0, 0.5), w(1, 0.5)];
+        let id: Vec<f32> = (0..16).map(|k| if k % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        let mut moved = id.clone();
+        moved[12] = 2.0; // joint 1 two along x (USD rows: the translation in row 3)
+        let mut both = id.clone();
+        both.extend_from_slice(&id);
+        let mut pose = id.clone();
+        pose.extend_from_slice(&moved);
+        let geom = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let r = widen_for_poses(&centres, &own, &parent, &mut rho, &skin, 2, 2, &geom, &[both, pose], 2).unwrap();
+        // Posed: leaf 1 at 3, the merge at 1.5; the merge's sphere about its
+        // stored 0.5 must reach leaf 1's 3 + 0.1.
+        assert!(rho[2] >= 2.6 - 1e-5, "{rho:?}");
+        assert!((r.largest_move - 2.0).abs() < 1e-5);
+        assert!((rho[1] - 2.1).abs() < 1e-5);
+    }
+
     use super::*;
 
     #[test]
@@ -606,4 +631,145 @@ mod tests {
         assert!((pairs[0].1 - 0.6).abs() < 1e-4 && (pairs[1].1 - 0.4).abs() < 1e-4);
         assert_eq!(grads, vec![[0.0, 0.0]]);
     }
+}
+
+/// What `widen_for_poses` did.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoseWidening {
+    pub poses: usize,
+    pub nodes: usize,
+    /// Nodes whose sphere grew, and the largest and mean growth (metres).
+    pub widened: usize,
+    pub largest: f32,
+    pub mean: f32,
+    /// The largest displacement of a node's centre over the poses.
+    pub largest_move: f32,
+}
+
+/// A centre posed by linear blend skinning (athenea_adapter/skin.slang
+/// without the weights' gradients): `bound` (the centre through
+/// geomBindTransform) carried by each influence's joint.
+fn posed_centre(bound: [f32; 3], skin: &[u32], xforms: &[f32], joints: usize) -> [f32; 3] {
+    let mut moved = [0f32; 3];
+    let mut total = 0f32;
+    for &w in skin {
+        let (j, v) = unpack_influence(w);
+        if v.is_nan() || v <= 1e-5 || j as usize >= joints {
+            continue;
+        }
+        let m = &xforms[16 * j as usize..16 * j as usize + 16];
+        for d in 0..3 {
+            moved[d] += v * (bound[0] * m[d] + bound[1] * m[4 + d] + bound[2] * m[8 + d] + m[12 + d]);
+        }
+        total += v;
+    }
+    if total > 1e-5 { moved } else { bound }
+}
+
+/// Every node's sphere (`rho`, about its stored centre `centres`) widened
+/// to hold its subtree in each of `poses` (`joints x 16` USD rows a pose,
+/// `skinningXforms`) as well as at rest (thread DD): the error cut tests a
+/// node at its stored centre, so with the eye anywhere and the cloud in any
+/// of these poses the widened test refines at least what the posed tree's
+/// own test would. Per pose the subtree's radius is rebuilt as the bounds
+/// were (each node's own radius `own`, then max over children of the
+/// distance between the posed centres plus the child's), and the node keeps
+/// max(rho, |posed - stored| + posed radius). `parent` has children before
+/// parents (a root its own index); `skin` `stride` words a node, its first
+/// `influences` the packed influences.
+pub fn widen_for_poses(
+    centres: &[[f32; 3]],
+    own: &[f32],
+    parent: &[u32],
+    rho: &mut [f32],
+    skin: &[u32],
+    influences: usize,
+    stride: usize,
+    geom_bind: &[f32; 16],
+    poses: &[Vec<f32>],
+    joints: usize,
+) -> Result<PoseWidening> {
+    let n = centres.len();
+    if own.len() != n || parent.len() != n || rho.len() != n || skin.len() != stride * n {
+        bail!("widen_for_poses: {} centres, {} own radii, {} parents, {} rho, {} skin words", n, own.len(), parent.len(), rho.len(), skin.len());
+    }
+    for (k, &p) in parent.iter().enumerate() {
+        if (p as usize) < k {
+            bail!("widen_for_poses: node {k}'s parent {p} comes before it");
+        }
+    }
+    let bound: Vec<[f32; 3]> = centres
+        .iter()
+        .map(|c| [0, 1, 2].map(|d| c[0] * geom_bind[d] + c[1] * geom_bind[4 + d] + c[2] * geom_bind[8 + d] + geom_bind[12 + d]))
+        .collect();
+    let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).min(8).min(poses.len().max(1));
+    let per = poses.len().div_ceil(threads.max(1));
+    let parts: Vec<(Vec<f32>, f32)> = std::thread::scope(|s| {
+        let hs: Vec<_> = poses
+            .chunks(per.max(1))
+            .map(|chunk| {
+                let bound = &bound;
+                s.spawn(move || {
+                    let mut need = vec![0f32; n];
+                    let mut posed = vec![[0f32; 3]; n];
+                    let mut r = vec![0f32; n];
+                    let mut most = 0f32;
+                    for x in chunk {
+                        for k in 0..n {
+                            posed[k] = posed_centre(bound[k], &skin[stride * k..stride * k + influences], x, joints);
+                            r[k] = own[k];
+                        }
+                        for k in 0..n {
+                            let p = parent[k] as usize;
+                            if p != k && p < n {
+                                let d = dist3(posed[p], posed[k]) + r[k];
+                                if d > r[p] {
+                                    r[p] = d;
+                                }
+                            }
+                            let m = dist3(posed[k], centres[k]);
+                            most = most.max(m);
+                            need[k] = need[k].max(m + r[k]);
+                        }
+                    }
+                    (need, most)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut report = PoseWidening { poses: poses.len(), nodes: n, ..Default::default() };
+    let mut sum = 0f64;
+    for k in 0..n {
+        let need = parts.iter().map(|(v, _)| v[k]).fold(0f32, f32::max);
+        if need > rho[k] {
+            let g = need - rho[k];
+            report.widened += 1;
+            report.largest = report.largest.max(g);
+            sum += g as f64;
+            rho[k] = need;
+        }
+    }
+    report.largest_move = parts.iter().map(|p| p.1).fold(0f32, f32::max);
+    report.mean = (sum / report.widened.max(1) as f64) as f32;
+    Ok(report)
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// The poses of `clips` a widening takes: every `step`-th sample of each
+/// clip and its last.
+pub fn clip_poses(clips: &[SkinClip], joints: usize, step: usize) -> Vec<Vec<f32>> {
+    let per = 16 * joints;
+    let mut out = Vec::new();
+    for c in clips {
+        let m = c.times.len();
+        for s in (0..m).step_by(step.max(1)).chain((m > 0).then_some(m - 1)) {
+            out.push(c.xforms[s * per..(s + 1) * per].to_vec());
+        }
+    }
+    out
 }

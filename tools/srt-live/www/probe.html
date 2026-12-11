@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live probe</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; background: #111; color: #ddd; }
+  h1 { font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  td { border-bottom: 1px solid #333; padding: 3px 4px; vertical-align: top; }
+  .ok { color: #7d7; } .no { color: #e77; }
+  pre { white-space: pre-wrap; font-size: 11px; color: #aaa; }
+  button { font-size: 15px; padding: 8px 14px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Live probe (WebGPU, HEVC WebCodecs, WebTransport, WebSocket)</h1>
+<p id="state">running…</p>
+<table id="out"></table>
+<button id="again">Run again</button>
+<pre id="raw"></pre>
+<script type="module">
+// What this device can do for the live sparrow (athenea's .athv records:
+// all-intra HEVC Main 8-bit 4:2:0, data in the luma). The results go back to
+// the Mac (POST /report, written to the server's reports/ folder).
+const out = document.getElementById("out");
+const report = { when: new Date().toISOString(), ua: navigator.userAgent,
+  screen: [screen.width, screen.height, devicePixelRatio], secure: isSecureContext };
+const row = (name, ok, detail = "") => {
+  const tr = out.insertRow();
+  tr.insertCell().textContent = name;
+  const c = tr.insertCell();
+  c.textContent = ok === null ? "-" : ok ? "yes" : "no";
+  c.className = ok ? "ok" : ok === false ? "no" : "";
+  tr.insertCell().textContent = detail;
+};
+
+async function webgpu() {
+  if (!navigator.gpu) { row("WebGPU", false, "no navigator.gpu"); return; }
+  const a = await navigator.gpu.requestAdapter();
+  if (!a) { row("WebGPU", false, "no adapter"); return; }
+  const l = a.limits;
+  const pick = ["maxStorageBufferBindingSize", "maxBufferSize", "maxStorageBuffersPerShaderStage",
+    "maxComputeWorkgroupsPerDimension", "maxTextureDimension2D", "maxComputeInvocationsPerWorkgroup"];
+  report.gpu = { features: [...a.features], limits: Object.fromEntries(pick.map((k) => [k, l[k]])),
+    info: a.info ? { vendor: a.info.vendor, architecture: a.info.architecture } : null };
+  row("WebGPU", true, pick.map((k) => `${k} ${l[k]}`).join(", "));
+}
+
+async function hevc() {
+  if (typeof VideoDecoder === "undefined") { row("VideoDecoder", false, "no WebCodecs"); return; }
+  const sizes = [[1920, 1080], [2048, 2048], [3840, 2160], [4096, 2304], [4096, 4096],
+    [4608, 4480], [6144, 6144], [8192, 4320], [8192, 8192]];
+  const codecs = ["hvc1.1.6.L153.B0", "hev1.1.6.L153.B0", "hvc1.1.6.L156.B0", "hvc1.1.6.L183.B0",
+    "hvc1.1.6.L186.B0", "hev1.1.6.L186.B0", "hvc1.2.4.L153.B0"];
+  report.hevc = [];
+  for (const codec of codecs) {
+    const yes = [];
+    for (const [w, h] of sizes) {
+      for (const hw of ["prefer-hardware", "no-preference"]) {
+        let r;
+        try {
+          r = await VideoDecoder.isConfigSupported({ codec, codedWidth: w, codedHeight: h, hardwareAcceleration: hw });
+        } catch (e) { r = { supported: false, error: String(e) }; }
+        report.hevc.push({ codec, w, h, hw, supported: !!r.supported, error: r.error });
+        if (r.supported && hw === "prefer-hardware") yes.push(`${w}x${h}`);
+      }
+    }
+    row(`HEVC ${codec}`, yes.length > 0, yes.join(" ") || "none");
+  }
+}
+
+function webtransport() {
+  const has = typeof WebTransport !== "undefined";
+  report.webtransport = { present: has,
+    datagrams: has && "datagrams" in WebTransport.prototype };
+  row("WebTransport", has, has ? `datagrams in prototype: ${report.webtransport.datagrams}` : "not exposed");
+}
+
+function websocket() {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+    const pings = [];
+    let bw = null;
+    const done = (ok, detail) => { ws.close(); row("WebSocket", ok, detail); resolve(); };
+    setTimeout(() => done(false, "timeout"), 20000);
+    ws.onerror = () => done(false, "error");
+    ws.onopen = () => {
+      for (let i = 0; i < 10; i++) setTimeout(() => ws.send(JSON.stringify({ t: "ping", c: performance.now() })), i * 50);
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data === "string") {
+        const m = JSON.parse(e.data);
+        if (m.t === "pong") {
+          pings.push(performance.now() - m.c);
+          if (pings.length === 10) {
+            bw = { start: performance.now(), bytes: 0 };
+            ws.send(JSON.stringify({ t: "bw", mb: 64 }));
+          }
+        } else if (m.t === "bwdone") {
+          const secs = (performance.now() - bw.start) / 1000;
+          const mbit = (bw.bytes * 8) / secs / 1e6;
+          pings.sort((a, b) => a - b);
+          report.websocket = { rttMedianMs: pings[5], rttMinMs: pings[0], mbit, bytes: bw.bytes, secs };
+          done(true, `RTT median ${pings[5].toFixed(1)} ms, down ${mbit.toFixed(0)} Mbit/s (${(bw.bytes / 1e6).toFixed(0)} MB in ${secs.toFixed(1)} s)`);
+        }
+      } else if (bw) bw.bytes += e.data.byteLength;
+    };
+  });
+}
+
+async function run() {
+  out.textContent = "";
+  document.getElementById("state").textContent = "running…";
+  row("Secure context", isSecureContext, location.origin);
+  for (const step of [webgpu, hevc, webtransport, websocket]) {
+    try { await step(); } catch (e) { row(step.name, false, String(e)); }
+  }
+  document.getElementById("raw").textContent = JSON.stringify(report, null, 1);
+  try {
+    await fetch("/report", { method: "POST", body: JSON.stringify(report) });
+    document.getElementById("state").textContent = "done; results sent to the Mac.";
+  } catch {
+    document.getElementById("state").textContent = "done (could not send the results).";
+  }
+}
+document.getElementById("again").onclick = run;
+run();
+</script>
+</body>
+</html>

@@ -6,7 +6,13 @@
 //! cells above the horizon are all open never darken anything under any
 //! dome and are left out.
 //!
-//!   cargo run --release --example floor_shadow -- catcher.athc out.bin [--merge N]
+//!   cargo run --release --example floor_shadow -- catcher.athc out.bin [--merge N] [--up y]
+//!
+//! --up y: the catcher was baked in a Y-up stage (athenea's ShadowCatcher
+//! takes the stage's upAxis; the chess pieces' floor is y = const, its open
+//! cells the +Y hemisphere). Written in the Z-up frame the format keeps, by
+//! the rotation (x, y, z) -> (x, -z, y), +90 deg about X: positions, the
+//! covariance and each open cell (resampled at the nearest source cell).
 //!
 //! --merge N: the gaussians merged N x N on the floor (a grid of N times
 //! their spacing): moment-matched (centre and covariance weighted by
@@ -24,6 +30,18 @@ use std::collections::HashMap;
 
 fn f16_of(bits: u32) -> f32 {
     half::f16::from_bits(bits as u16).to_f32()
+}
+
+/// The octahedral square's (u, v) of a unit direction (oct_decode's inverse).
+fn oct_encode(d: [f32; 3]) -> (f32, f32) {
+    let l = d[0].abs() + d[1].abs() + d[2].abs();
+    let (mut x, mut y) = (d[0] / l, d[1] / l);
+    if d[2] < 0.0 {
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        y = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+    }
+    (x * 0.5 + 0.5, y * 0.5 + 0.5)
 }
 
 fn oct_decode(u: f32, v: f32) -> [f32; 3] {
@@ -95,18 +113,46 @@ fn merge(recs: Vec<Rec>, cell: f64, words: usize) -> Vec<Rec> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    anyhow::ensure!(
-        args.len() == 2 || (args.len() == 4 && args[2] == "--merge"),
-        "usage: floor_shadow catcher.athc out.bin [--merge N]"
-    );
-    let merge_n: f64 = if args.len() == 4 { args[3].parse()? } else { 1.0 };
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let usage = "usage: floor_shadow catcher.athc out.bin [--merge N] [--up y|z]";
+    let mut args = Vec::new();
+    let mut merge_n = 1.0f64;
+    let mut y_up = false;
+    let mut it = all.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--merge" => merge_n = it.next().ok_or_else(|| anyhow::anyhow!(usage))?.parse()?,
+            "--up" => {
+                y_up = match it.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("y") => true,
+                    Some("z") => false,
+                    _ => anyhow::bail!(usage),
+                }
+            }
+            _ => args.push(a.clone()),
+        }
+    }
+    anyhow::ensure!(args.len() == 2, "{usage}");
     let bytes = std::fs::read(&args[0])?;
     let file = spark_lib::athc_v3::read_v3(&bytes).or_else(|_| AthcFile::read(&bytes))?;
     let b = file.splats();
     let words = b.shadow_bits.len() / b.n.max(1);
     anyhow::ensure!(words >= 8, "no open-direction cells ({words} words a splat)");
     let side = ((words * 32) as f32).sqrt().round() as usize;
+    // With --up y, each Z-up cell's source cell in the Y-up bake: the
+    // direction d' turned back, (d'x, d'z, -d'y).
+    let source: Vec<usize> = (0..side * side)
+        .map(|c| {
+            if !y_up {
+                return c;
+            }
+            let d = oct_decode(((c % side) as f32 + 0.5) / side as f32, ((c / side) as f32 + 0.5) / side as f32);
+            let (u, v) = oct_encode([d[0], d[2], -d[1]]);
+            let cx = ((u * side as f32) as usize).min(side - 1);
+            let cy = ((v * side as f32) as usize).min(side - 1);
+            cy * side + cx
+        })
+        .collect();
     // The cells above the floor (a catcher's normal is +Z in the stage).
     let above: Vec<bool> = (0..side * side)
         .map(|c| oct_decode(((c % side) as f32 + 0.5) / side as f32, ((c / side) as f32 + 0.5) / side as f32)[2] > 0.0)
@@ -114,7 +160,13 @@ fn main() -> anyhow::Result<()> {
     let mut recs = Vec::new();
     let mut z_sum = 0f64;
     for i in 0..b.n {
-        let cells = &b.shadow_bits[i * words..i * words + words];
+        let baked_cells = &b.shadow_bits[i * words..i * words + words];
+        let mut cells = vec![0u32; words];
+        for (c, &from) in source.iter().enumerate() {
+            if (baked_cells[from >> 5] >> (from & 31)) & 1 == 1 {
+                cells[c >> 5] |= 1 << (c & 31);
+            }
+        }
         let closed = (0..side * side).any(|c| above[c] && (cells[c >> 5] >> (c & 31)) & 1 == 0);
         let opacity = b.positions[i * 4 + 3];
         if !closed || opacity.is_nan() || opacity <= 0.0 {
@@ -123,18 +175,23 @@ fn main() -> anyhow::Result<()> {
         let sh = &b.shape[i * 4..i * 4 + 4];
         let s = [f16_of(sh[1] & 0xffff).exp(), f16_of(sh[1] >> 16).exp(), f16_of(sh[2] & 0xffff).exp()];
         let [x, y, z, w] = decode_quaternion(sh[0]);
-        // Rotation matrix rows (x, y only: the floor's block).
-        let r = [
+        // Rotation matrix rows (x, y only: the floor's block). With --up y
+        // the Z-up frame's rows x and y are the bake's x and -z.
+        let rows = [
             [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
             [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
         ];
+        let r = if y_up { [rows[0], rows[2].map(|v| -v)] } else { [rows[0], rows[1]] };
         let cov = |a: usize, c: usize| (0..3).map(|k| r[a][k] * r[c][k] * s[k] * s[k]).sum::<f32>() as f64;
-        z_sum += b.positions[i * 4 + 2] as f64;
+        let pos = &b.positions[i * 4..i * 4 + 3];
+        let (px, py, pz) = if y_up { (pos[0], -pos[2], pos[1]) } else { (pos[0], pos[1], pos[2]) };
+        z_sum += pz as f64;
         recs.push(Rec {
-            p: [b.positions[i * 4] as f64, b.positions[i * 4 + 1] as f64],
+            p: [px as f64, py as f64],
             c: [cov(0, 0), cov(0, 1), cov(1, 1)],
             o: opacity as f64,
-            cells: cells.to_vec(),
+            cells,
         });
     }
     let z0 = (z_sum / (recs.len().max(1) as f64)) as f32;

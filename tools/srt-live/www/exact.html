@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luma exactness</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; background: #111; color: #ddd; }
+  pre { white-space: pre-wrap; font-size: 11px; }
+</style>
+</head>
+<body>
+<h1 style="font-size:16px">Luma exactness (HEVC limited vs full range)</h1>
+<p id="state">running…</p>
+<pre id="out"></pre>
+<script type="module">
+// Decodes one 1080p IDR coded in limited range and one in full range, and
+// uploads each decoded luma plane (VideoFrame.copyTo) to the Mac, which
+// compares it byte for byte with ffmpeg's Y plane. Also reports the frame's
+// colorSpace, to see whether Safari rescales the range on the way out.
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += `${s}\n`; };
+const report = { when: new Date().toISOString(), ua: navigator.userAgent, runs: [] };
+for (const range of ["limited", "full"]) {
+  const data = new Uint8Array(await (await fetch(`hevc/r1920x1080-${range}.hevc`)).arrayBuffer());
+  const run = { range };
+  try {
+    const frame = await new Promise((resolve, reject) => {
+      const d = new VideoDecoder({ output: resolve, error: reject });
+      d.configure({ codec: "hvc1.1.6.L120.B0", codedWidth: 1920, codedHeight: 1080, hardwareAcceleration: "prefer-hardware" });
+      d.decode(new EncodedVideoChunk({ type: "key", timestamp: 0, data }));
+      d.flush().catch(reject);
+    });
+    const cs = frame.colorSpace;
+    run.format = frame.format;
+    run.colorSpace = cs && { fullRange: cs.fullRange, matrix: cs.matrix, primaries: cs.primaries, transfer: cs.transfer };
+    const buf = new Uint8Array(frame.allocationSize());
+    const layout = await frame.copyTo(buf);
+    run.layout = layout;
+    const y = new Uint8Array(1920 * 1080);
+    for (let r = 0; r < 1080; r++)
+      y.set(buf.subarray(layout[0].offset + r * layout[0].stride, layout[0].offset + r * layout[0].stride + 1920), r * 1920);
+    frame.close();
+    await fetch(`/upload/r1920x1080-${range}.iphone.y`, { method: "POST", body: y });
+    log(`${range}: ${run.format} colorSpace ${JSON.stringify(run.colorSpace)} uploaded`);
+  } catch (e) {
+    run.error = String(e);
+    log(`${range}: ${run.error}`);
+  }
+  report.runs.push(run);
+}
+await fetch("/report", { method: "POST", body: JSON.stringify(report) });
+document.getElementById("state").textContent = "done; results sent to the Mac.";
+</script>
+</body>
+</html>

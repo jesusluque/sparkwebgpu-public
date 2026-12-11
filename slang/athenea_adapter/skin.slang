@@ -69,6 +69,8 @@ StructuredBuffer<float4>            skinXforms;      // 4 rows a joint, vectors 
 ConstantBuffer<AtheneaSkinParams>   skinParams;
 
 static const float kEps = 1.0e-5;
+/// athenea splat_skin.slang's: the weights' total change across one size at most.
+static const float kWeightReach = 0.5;
 
 bool skinFlag(uint f) { return (skinParams.flags & f) != 0u; }
 
@@ -101,6 +103,7 @@ PosedSplat skinSplat(uint at, float3 center, float4 quaternion, float3 scale, fl
     float3   alongV = float3(0.0, 0.0, 0.0);
     float2   gradientSum = float2(0.0, 0.0);
     float2   lastGradient = float2(0.0, 0.0);
+    float2   gradientReach = float2(0.0, 0.0);
     float    total = 0.0;
     const bool gradientsIn = skinFlag(kSkinJacobian) && skinParams.gradientWords > 0u &&
                              skinParams.gradients != ATTRIB_NONE;
@@ -134,6 +137,7 @@ PosedSplat skinSplat(uint at, float3 center, float4 quaternion, float3 scale, fl
             alongU += carried.xyz * gradient.x;
             alongV += carried.xyz * gradient.y;
             gradientSum += gradient;
+            gradientReach += abs(gradient);
         }
         if (!(weight > kEps)) {
             continue;
@@ -151,6 +155,12 @@ PosedSplat skinSplat(uint at, float3 center, float4 quaternion, float3 scale, fl
     }
     alongU -= moved.xyz * gradientSum.x;
     alongV -= moved.xyz * gradientSum.y;
+    // athenea's "gradients' reach" (splat_skin.slang): the weights may not
+    // change across the gaussian by more than their range, so along each rest
+    // axis `size * sum_k |gradient_k|` is held to kWeightReach.
+    const float2 reach = gradientReach * scale.xy;
+    alongU *= reach.x > kWeightReach ? kWeightReach / reach.x : 1.0;
+    alongV *= reach.y > kWeightReach ? kWeightReach / reach.y : 1.0;
     PosedSplat out;
     out.center = moved.xyz;
 

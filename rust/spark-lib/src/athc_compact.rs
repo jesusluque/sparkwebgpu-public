@@ -98,6 +98,161 @@ pub const P_RHO: usize = 29;
 /// v3: the cone word's 4 bytes, the occlusion index's 2.
 pub const P_CONE: usize = 31;
 pub const P_OCCLUSION: usize = 35;
+/// The skin plane (thread DD): a skinned piece's sections hold one more
+/// plane after the v3 planes, 16 bytes a node -- four joints of 10 bits
+/// (bits 0-39) and three weights of 8 bits (40-63; the fourth is 255 less
+/// their sum), then the weights' gradients (athenea's jointWeightGradients,
+/// d w_k / d u and d w_k / d v for the first three joints, the fourth's
+/// their negated sum) as six s8 over the node's scale 2^((code - 128) / 8)
+/// (byte 14; 0: none), byte 15 spare. A node nothing carries: every id
+/// `SKIN_NO_JOINT`, weights 0.
+pub const P_SKIN: usize = PLANES;
+pub const SKIN_PLANE_BYTES: usize = 16;
+pub const NODE_BYTES_SKINNED: usize = NODE_BYTES + SKIN_PLANE_BYTES;
+pub const PLANES_SKINNED: usize = PLANES + 1;
+pub const GPU_NODE_BYTES_SKINNED: usize = GPU_NODE_BYTES + SKIN_PLANE_BYTES;
+pub const SKIN_JOINT_BITS: u32 = 10;
+pub const SKIN_NO_JOINT: u32 = (1 << SKIN_JOINT_BITS) - 1;
+/// The table's flags (thread DD): the transfer is athenea's zonal lobes
+/// (in the cluster and weights planes, `encode_zonal`); the skin plane.
+pub const TABLE_ZONAL: u32 = 64;
+pub const TABLE_SKINNED: u32 = 128;
+
+/// Width in bytes of plane k (the skin plane's included).
+pub fn plane_width(k: usize) -> usize {
+    if k == P_SKIN { SKIN_PLANE_BYTES } else { PLANE_WIDTHS[k] as usize }
+}
+
+/// The planes the GPU keeps, in a container's order.
+pub fn gpu_planes(skinned: bool) -> Vec<usize> {
+    (0..GPU_PLANES).chain(skinned.then_some(P_SKIN)).collect()
+}
+
+/// Bytes a node of a section, skinned or not.
+pub fn node_bytes(skinned: bool) -> usize {
+    if skinned { NODE_BYTES_SKINNED } else { NODE_BYTES }
+}
+
+/// A node's skin plane from its SKIN words (athc_skin: `influences` words
+/// joint u16 | weight unorm16, then the gradient words, two halves each):
+/// ids as they are, the weights on 255 steps by their running sum (the four
+/// add up to 255), the gradients as s8 over a shared power-of-two scale.
+pub fn encode_skin(influences: &[u32], gradients: &[u32]) -> Result<[u32; 4]> {
+    let mut total = 0f32;
+    let mut iw = [(SKIN_NO_JOINT, 0f32); 4];
+    for (k, &w) in influences.iter().take(4).enumerate() {
+        let (j, v) = crate::athc_skin::unpack_influence(w);
+        if j >= SKIN_NO_JOINT {
+            if v > 0.0 {
+                bail!("compact skin: joint {j}, the plane holds {} bits", SKIN_JOINT_BITS);
+            }
+            continue;
+        }
+        iw[k] = (j, v.max(0.0));
+        total += v.max(0.0);
+    }
+    let mut out = [0u32; 4];
+    let mut bits = 0u64;
+    if total.is_nan() || total <= 1e-5 {
+        bits = (0..4).fold(0u64, |a, k| a | (SKIN_NO_JOINT as u64) << (10 * k));
+    } else {
+        let (mut run, mut given) = (0f32, 0u32);
+        for (k, &(j, v)) in iw.iter().enumerate() {
+            bits |= (j as u64) << (10 * k);
+            run += v / total;
+            let upto = if k == 3 { 255 } else { (run * 255.0).round().min(255.0) as u32 };
+            let q = upto.saturating_sub(given);
+            given += q;
+            if k < 3 {
+                bits |= (q as u64) << (40 + 8 * k);
+            }
+        }
+    }
+    out[0] = bits as u32;
+    out[1] = (bits >> 32) as u32;
+    let mut g = [0f32; 6];
+    for (k, &w) in gradients.iter().take(3).enumerate() {
+        let (a, b) = (low_half(w), high_half(w));
+        g[2 * k] = if a.is_finite() { a } else { 0.0 };
+        g[2 * k + 1] = if b.is_finite() { b } else { 0.0 };
+    }
+    let m = g.iter().fold(0f32, |a, v| a.max(v.abs()));
+    if m > 0.0 {
+        let code = ((m.log2() * 8.0).ceil() as i32 + 128).clamp(1, 255);
+        let scale = 2f32.powf((code - 128) as f32 / 8.0);
+        let q: Vec<u32> = g.iter().map(|v| ((v / scale * 127.0).round().clamp(-127.0, 127.0) as i32 as u8) as u32).collect();
+        out[2] = q[0] | q[1] << 8 | q[2] << 16 | q[3] << 24;
+        out[3] = q[4] | q[5] << 8 | (code as u32) << 16;
+    }
+    Ok(out)
+}
+
+/// `encode_skin`'s plane back: (joint, weight) four times (a weight 0
+/// where nothing carries), and the six gradients.
+pub fn decode_skin(w: [u32; 4]) -> ([(u32, f32); 4], [f32; 6]) {
+    let v = w[0] as u64 | (w[1] as u64) << 32;
+    let mut out = [(0u32, 0f32); 4];
+    let mut sum = 0u32;
+    for k in 0..4 {
+        let j = ((v >> (10 * k)) & SKIN_NO_JOINT as u64) as u32;
+        let q = if k < 3 { ((v >> (40 + 8 * k)) & 255) as u32 } else { 255u32.saturating_sub(sum) };
+        sum += q;
+        out[k] = (j, if j == SKIN_NO_JOINT { 0.0 } else { q as f32 / 255.0 });
+    }
+    let code = (w[3] >> 16) & 255;
+    let mut g = [0f32; 6];
+    if code > 0 {
+        let scale = 2f32.powf((code as i32 - 128) as f32 / 8.0);
+        let bytes = [w[2], w[2] >> 8, w[2] >> 16, w[2] >> 24, w[3], w[3] >> 8];
+        for k in 0..6 {
+            g[k] = (bytes[k] as u8 as i8) as f32 / 127.0 * scale;
+        }
+    }
+    (out, g)
+}
+
+/// A zonal transfer (two lobes: octahedral square x, y in [0, 1], then
+/// z0, z1, z2) in 96 bits, three words: the axes 10 + 10 bits a lobe (bits
+/// 0-39), z0 of each lobe 10 bits unsigned in [0, scale0] (40-59), z1 then
+/// z2 of each lobe 9 bits signed in [-scale, scale] (60-95).
+pub fn encode_zonal(v: &[f32; 10], scale: &[f32; 3]) -> [u32; 3] {
+    let mut bits = 0u128;
+    let mut put = |at: u32, width: u32, q: i64| {
+        bits |= ((q as u128) & ((1u128 << width) - 1)) << at;
+    };
+    for l in 0..2 {
+        for a in 0..2 {
+            put(20 * l + 10 * a, 10, (v[5 * l as usize + a as usize].clamp(0.0, 1.0) * 1023.0).round() as i64);
+        }
+        put(40 + 10 * l, 10, ((v[5 * l as usize + 2] / scale[0]).clamp(0.0, 1.0) * 1023.0).round() as i64);
+        for b in 1..3u32 {
+            let z = v[5 * l as usize + 2 + b as usize] / scale[b as usize];
+            put(60 + 18 * (b - 1) + 9 * l, 9, (z.clamp(-1.0, 1.0) * 255.0).round() as i64);
+        }
+    }
+    [bits as u32, (bits >> 32) as u32, (bits >> 64) as u32]
+}
+
+/// `encode_zonal` back (compact.slang zonalOf).
+pub fn decode_zonal(w: [u32; 3], scale: &[f32; 3]) -> [f32; 10] {
+    let bits = w[0] as u128 | (w[1] as u128) << 32 | (w[2] as u128) << 64;
+    let get = |at: u32, width: u32| ((bits >> at) & ((1u128 << width) - 1)) as i64;
+    let signed = |at: u32| {
+        let q = get(at, 9);
+        if q >= 256 { q - 512 } else { q }
+    };
+    let mut v = [0f32; 10];
+    for l in 0..2u32 {
+        let o = 5 * l as usize;
+        v[o] = get(20 * l, 10) as f32 / 1023.0;
+        v[o + 1] = get(20 * l + 10, 10) as f32 / 1023.0;
+        v[o + 2] = get(40 + 10 * l, 10) as f32 / 1023.0 * scale[0];
+        v[o + 3] = signed(60 + 9 * l) as f32 / 255.0 * scale[1];
+        v[o + 4] = signed(78 + 9 * l) as f32 / 255.0 * scale[2];
+    }
+    v
+}
+
 /// The children word: place (bits 0-11) | count (12-23) | flags (24-31).
 pub const KIDS_PLACE_BITS: u32 = 12;
 pub const KIDS_COUNT_BITS: u32 = 12;
@@ -577,6 +732,11 @@ pub struct CompactTables {
     /// Which of the asset's bases (thread CX; 0 the first, word 20 of the
     /// blob, 0 in every file before).
     pub basis_index: u32,
+    /// A zonal transfer (thread DD, TABLE_ZONAL): its coefficients' scales
+    /// by band (words 21-23); no basis, no clusters.
+    pub zonal: Option<[f32; 3]>,
+    /// The skin plane (TABLE_SKINNED): NODE_BYTES_SKINNED a node.
+    pub skinned: bool,
 }
 
 impl CompactTables {
@@ -617,7 +777,8 @@ impl CompactTables {
     /// id lo, hi, asset name at, its bytes, 0 x 4), the plane widths, then
     /// the asset's name and the arrays at 16-word boundaries.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let head = TABLE_FIXED_WORDS + PLANES;
+        let planes = if self.skinned { PLANES_SKINNED } else { PLANES };
+        let head = TABLE_FIXED_WORDS + planes;
         let name_at = head.div_ceil(16) * 16;
         let name = self.asset_name.as_bytes();
         let name_words = if self.asset_flags == 0 { 0 } else { ASSET_NAME_BYTES / 4 };
@@ -626,12 +787,16 @@ impl CompactTables {
         let basis_at = (materials_at + self.materials.len()).div_ceil(16) * 16;
         let total = (basis_at + self.basis.len()).div_ceil(16) * 16;
         let mut w = vec![0u32; total];
-        let flags = ((self.linear as u32) * TABLE_LINEAR) | ((self.curvature as u32) * TABLE_CURVATURE) | self.asset_flags;
+        let flags = ((self.linear as u32) * TABLE_LINEAR)
+            | ((self.curvature as u32) * TABLE_CURVATURE)
+            | self.asset_flags
+            | if self.zonal.is_some() { TABLE_ZONAL } else { 0 }
+            | if self.skinned { TABLE_SKINNED } else { 0 };
         w[..20].copy_from_slice(&[
             TABLE_MAGIC,
             TABLE_VERSION,
-            NODE_BYTES as u32,
-            PLANES as u32,
+            node_bytes(self.skinned) as u32,
+            planes as u32,
             HEAD_WORDS as u32,
             self.entries() as u32,
             (self.materials.len() / 4) as u32,
@@ -650,7 +815,15 @@ impl CompactTables {
             if name_words > 0 { name.len().min(ASSET_NAME_BYTES) as u32 } else { 0 },
         ]);
         w[20] = self.basis_index;
-        w[TABLE_FIXED_WORDS..head].copy_from_slice(&PLANE_WIDTHS);
+        if let Some(z) = self.zonal {
+            for k in 0..3 {
+                w[21 + k] = z[k].to_bits();
+            }
+        }
+        w[TABLE_FIXED_WORDS..TABLE_FIXED_WORDS + PLANES].copy_from_slice(&PLANE_WIDTHS);
+        if self.skinned {
+            w[TABLE_FIXED_WORDS + P_SKIN] = SKIN_PLANE_BYTES as u32;
+        }
         w[codebook_at..codebook_at + self.codebook.len()].copy_from_slice(&self.codebook);
         w[materials_at..materials_at + self.materials.len()].copy_from_slice(&self.materials);
         w[basis_at..basis_at + self.basis.len()].copy_from_slice(&self.basis);
@@ -667,7 +840,14 @@ impl CompactTables {
         if w(0)? != TABLE_MAGIC || !(w(1)? == TABLE_VERSION || w(1)? == 2) {
             bail!("not a compact table (CMPT v2 or v{TABLE_VERSION}; v1 files: athc-convert --compact-rebase)");
         }
-        let (bytes, planes) = if w(1)? == 2 { (NODE_BYTES_V2, PLANES_V2) } else { (NODE_BYTES, PLANES) };
+        let skinned = w(1)? == TABLE_VERSION && w(10)? & TABLE_SKINNED != 0;
+        let (bytes, planes) = if w(1)? == 2 {
+            (NODE_BYTES_V2, PLANES_V2)
+        } else if skinned {
+            (NODE_BYTES_SKINNED, PLANES_SKINNED)
+        } else {
+            (NODE_BYTES, PLANES)
+        };
         if w(2)? as usize != bytes || w(3)? as usize != planes || w(4)? as usize != HEAD_WORDS {
             bail!("compact tables of another layout");
         }
@@ -688,6 +868,10 @@ impl CompactTables {
             asset_id: w(16)? as u64 | (w(17)? as u64) << 32,
             asset_name: String::from_utf8_lossy(name).into_owned(),
             basis_index: w(20)?,
+            zonal: (flags & TABLE_ZONAL != 0).then(|| -> Result<[f32; 3]> {
+                Ok([f32::from_bits(w(21)?), f32::from_bits(w(22)?), f32::from_bits(w(23)?)])
+            }).transpose()?,
+            skinned,
         })
     }
 }
@@ -830,7 +1014,7 @@ pub fn put_traversal(
         Some([0, 0]) | None => NO_CONE_WORD,
         Some(e) => e[1],
     };
-    if raw.len() == n * NODE_BYTES {
+    if raw.len() >= n * NODE_BYTES {
         put_bytes(raw, P_CONE, 4, n, i, cone);
         if occlusion > 0xffff {
             bail!("compact traversal: occlusion index {occlusion} past 16 bits");
@@ -883,6 +1067,12 @@ pub struct CompactOptions {
     /// piece's (every material of the piece must be in it).
     pub asset: Option<CompactAsset>,
     pub asset_name: String,
+    /// A skinned tree (thread DD): each node's SKIN words (`influences`
+    /// first, `stride` a node) go to the skin plane.
+    pub skin: Option<(usize, usize)>,
+    /// A zonal tier's coefficient scales given (pieces of one asset share
+    /// them: a pool takes one set); None: each band's largest.
+    pub zonal_scale: Option<[f32; 3]>,
 }
 
 impl Default for CompactOptions {
@@ -895,6 +1085,8 @@ impl Default for CompactOptions {
             levels: 7,
             asset: None,
             asset_name: String::new(),
+            skin: None,
+            zonal_scale: None,
         }
     }
 }
@@ -935,6 +1127,10 @@ pub struct CompactPages {
     pub heads: Vec<[u32; HEAD_WORDS]>,
     pub stats: CompactStats,
     pub runs: bool,
+    /// The cloud's refractive index (athenea's constant `athenea:splat:ior`;
+    /// 0: none), kept in the v3 header's constants (`athc_v3::CONSTANTS_MAGIC`;
+    /// thread DF: the player takes a solid glass's index from the data).
+    pub ior: f32,
 }
 
 type Mask = [u64; 4];
@@ -984,11 +1180,30 @@ pub fn lod_tree_words(block: &AthcBlock, i: usize) -> [u32; 4] {
 /// colours linear light when `linear` (stored as sRGB bytes, as the resident
 /// path does).
 pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &CompactOptions) -> Result<CompactPages> {
+    build_compact_with(pages, linear, Some(basis), o)
+}
+
+/// The compact tier of a tree whose transfer is athenea's zonal lobes
+/// (10 values a node, a skinned cloud's; thread DD): no basis, the lobes in
+/// the weights planes (`encode_zonal`), the 64 shadow bits (the lobes'
+/// frame) in the dictionary's entries' first two words.
+pub fn build_compact_zonal(pages: &[AthcBlock], linear: bool, o: &CompactOptions) -> Result<CompactPages> {
+    build_compact_with(pages, linear, None, o)
+}
+
+fn build_compact_with(pages: &[AthcBlock], linear: bool, basis: Option<&JointBasis>, o: &CompactOptions) -> Result<CompactPages> {
     let asset = o.asset.as_ref();
-    let basis_f16 = basis.table_f16();
+    let zonal = basis.is_none();
+    if zonal && asset.is_some_and(|a| !a.basis.is_empty()) {
+        bail!("compact: a zonal piece in an asset table with a basis");
+    }
+    let basis_f16 = basis.map(|b| b.table_f16()).unwrap_or_default();
+    let clusters = basis.map_or(0, |b| b.clusters);
+    let skinned = o.skin.is_some();
     // The asset's basis this piece uses (thread CX: an asset may hold several).
     let basis_index = match asset {
         Some(a) if !a.basis.is_empty() => {
+            let basis = basis.unwrap();
             a.basis_index(&basis_f16, basis.clusters as u32).ok_or_else(|| anyhow!("compact: the asset table holds no basis equal to this basis"))?
         }
         _ => 0,
@@ -1003,17 +1218,46 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
         if b.normals.len() != b.n || b.pbr.len() != b.n || !(b.lobes.is_empty() || b.lobes.len() == 3 * b.n) {
             bail!("compact: page {p} lacks normals, pbr or lobes (3 words): n {} normals {} pbr {} lobes {}", b.n, b.normals.len(), b.pbr.len(), b.lobes.len());
         }
-        if b.shadow_bits.len() != 8 * b.n {
-            bail!("compact: page {p} lacks the shadow bits (8 words)");
+        let (shadow_words, transfer_words) = if zonal { (2, 5) } else { (8, 56) };
+        if b.shadow_bits.len() != shadow_words * b.n {
+            bail!("compact: page {p} lacks the shadow bits ({shadow_words} words)");
         }
-        if b.transfer.len() != 56 * b.n {
-            bail!("compact: page {p}: the transfer must be the full 112 values (usd-athc --transfer full)");
+        if b.transfer.len() != transfer_words * b.n {
+            bail!("compact: page {p}: the transfer must be {} (usd-athc --transfer full)", if zonal { "the zonal lobes' 10 values" } else { "the full 112 values" });
+        }
+        if let Some((_, stride)) = o.skin {
+            if b.skin.len() != stride * b.n {
+                bail!("compact: page {p} lacks its skin ({stride} words a node)");
+            }
         }
     }
+    // The zonal coefficients' scales: their largest by band.
+    let zonal_scale = zonal.then_some(o.zonal_scale).flatten().or_else(|| zonal.then(|| {
+        let mut m = [0f32; 3];
+        for b in pages {
+            for i in 0..b.n {
+                for v in 0..10 {
+                    if v % 5 < 2 {
+                        continue;
+                    }
+                    let w = b.transfer[5 * i + v / 2];
+                    let x = if v % 2 == 0 { low_half(w) } else { high_half(w) };
+                    if x.is_finite() {
+                        m[v % 5 - 2] = m[v % 5 - 2].max(x.abs());
+                    }
+                }
+            }
+        }
+        m.map(|v| if v > 0.0 { v } else { 1.0 })
+    }));
     let curvature = pages.iter().all(|b| b.curvature.len() == 2 * b.n) && pages.iter().any(|b| b.n > 0);
 
     // The shadow dictionary: every node of the piece.
-    let masks: Vec<Mask> = pages.iter().flat_map(|b| b.shadow_bits.chunks_exact(8).map(mask_of)).collect();
+    let masks: Vec<Mask> = if zonal {
+        pages.iter().flat_map(|b| b.shadow_bits.chunks_exact(2).map(|w| [w[0] as u64 | (w[1] as u64) << 32, 0, 0, 0])).collect()
+    } else {
+        pages.iter().flat_map(|b| b.shadow_bits.chunks_exact(8).map(mask_of)).collect()
+    };
     let mut distinct: Vec<Mask> = masks.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -1057,7 +1301,7 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
 
     let mut out_pages = Vec::with_capacity(pages.len());
     let mut heads = Vec::with_capacity(pages.len());
-    let mut used = vec![false; basis.clusters];
+    let mut used = vec![false; clusters];
     let (mut err2, mut ref2) = ([0f64; 3], [0f64; 3]);
     let mut node = 0usize;
     let nb = o.normal_bits;
@@ -1068,7 +1312,7 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
     let mut x = [0f32; 112];
     for (page, b) in pages.iter().enumerate() {
         let n = b.n;
-        let mut raw = vec![0u8; n * NODE_BYTES];
+        let mut raw = vec![0u8; n * node_bytes(skinned)];
         let at = |k: usize| plane_offset(k, n);
         // The page's box and ranges.
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -1172,6 +1416,44 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
             };
             used_materials.insert(m);
             raw[at(P_MATERIAL) + 2 * i..at(P_MATERIAL) + 2 * i + 2].copy_from_slice(&(m as u16).to_le_bytes());
+            if let Some((influences, stride)) = o.skin {
+                let v = encode_skin(&b.skin[stride * i..stride * i + influences], &b.skin[stride * i + influences..stride * (i + 1)])?;
+                for (k, word) in v.iter().enumerate() {
+                    let off = at(P_SKIN) + SKIN_PLANE_BYTES * i + 4 * k;
+                    raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            if let Some(scale) = zonal_scale {
+                let mut v = [0f32; 10];
+                for k in 0..10 {
+                    let w = b.transfer[5 * i + k / 2];
+                    v[k] = if k % 2 == 0 { low_half(w) } else { high_half(w) };
+                }
+                let words = encode_zonal(&v, &scale);
+                let back = decode_zonal(words, &scale);
+                for k in 0..10 {
+                    let blk = if k % 5 < 2 { 0 } else { 1 };
+                    err2[blk] += ((back[k] - v[k]) as f64).powi(2);
+                    ref2[blk] += (v[k] as f64).powi(2);
+                }
+                for blk in 0..3 {
+                    let off = at(P_WEIGHTS + blk) + 4 * i;
+                    raw[off..off + 4].copy_from_slice(&words[blk].to_le_bytes());
+                }
+                if labels[node] > SHADOW_INDEX_MASK {
+                    bail!("compact: a shadow dictionary of 32768 at most");
+                }
+                raw[at(P_SHADOW) + 2 * i..at(P_SHADOW) + 2 * i + 2].copy_from_slice(&(labels[node] as u16).to_le_bytes());
+                let tree = lod_tree_words(b, i);
+                let lode = (b.lod_error.len() == 2 * n).then(|| [b.lod_error[2 * i], b.lod_error[2 * i + 1]]);
+                if tree[2] & 0xffff > 0 && lode.is_none_or(|e| e[0] == 0) {
+                    size_mode += 1;
+                }
+                put_traversal(&mut raw, n, &head, page as u32, i, tree, lode, 0)?;
+                node += 1;
+                continue;
+            }
+            let basis = basis.unwrap();
             // The transfer: athenea's joint CPCA at `levels`.
             for v in 0..112 {
                 let w = b.transfer[56 * i + v / 2];
@@ -1229,7 +1511,7 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
         codebook: if asset_flags & TABLE_ASSET_CODEBOOK != 0 { Vec::new() } else { codebook.iter().flat_map(mask_words).collect() },
         materials: if asset_materials { Vec::new() } else { materials },
         basis: if asset_flags & TABLE_ASSET_BASIS != 0 { Vec::new() } else { basis_f16 },
-        clusters: basis.clusters as u32,
+        clusters: clusters as u32,
         normal_bits: nb,
         weight_bits: 4,
         linear: false,
@@ -1238,6 +1520,8 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
         asset_id: if asset_flags != 0 { asset.unwrap().id() } else { 0 },
         asset_name: if asset_flags != 0 { o.asset_name.clone() } else { String::new() },
         basis_index: if asset_flags & TABLE_ASSET_BASIS != 0 { basis_index } else { 0 },
+        zonal: zonal_scale,
+        skinned,
     };
     let stats = CompactStats {
         nodes: total,
@@ -1254,7 +1538,7 @@ pub fn build_compact(pages: &[AthcBlock], linear: bool, basis: &JointBasis, o: &
         size_mode_merges: size_mode,
         seconds: t.elapsed().as_secs_f32(),
     };
-    Ok(CompactPages { tables, pages: out_pages, heads, stats, runs: false })
+    Ok(CompactPages { tables, pages: out_pages, heads, stats, runs: false, ior: 0.0 })
 }
 
 /// One node of a compact page, decoded as compact.slang reads it (tests).
@@ -1272,6 +1556,9 @@ pub struct CompactNode {
     pub weights: [i32; 24],
     pub cells: [u32; 8],
     pub traversal: TraversalNode,
+    /// A zonal piece's lobes (thread DD), and a skinned piece's skin.
+    pub zonal: Option<[f32; 10]>,
+    pub skin: Option<([(u32, f32); 4], [f32; 6])>,
 }
 
 /// Node i of page `page`'s section (`raw`, n nodes, `head`) with its
@@ -1323,6 +1610,11 @@ pub fn decode_node(raw: &[u8], n: usize, head: &[u32; HEAD_WORDS], tables: &Comp
         weights,
         cells: tables.codebook[e..e + 8].try_into().unwrap(),
         traversal: traversal_node(raw, n, head, page, i),
+        zonal: tables.zonal.map(|z| decode_zonal([field(P_WEIGHTS), field(P_WEIGHTS + 1), field(P_WEIGHTS + 2)], &z)),
+        skin: tables.skinned.then(|| {
+            let at = plane_offset(P_SKIN, n) + SKIN_PLANE_BYTES * i;
+            decode_skin([0, 1, 2, 3].map(|k| u32::from_le_bytes(raw[at + 4 * k..at + 4 * k + 4].try_into().unwrap())))
+        }),
     }
 }
 
@@ -1399,6 +1691,9 @@ pub fn rebase_compact(bytes: &[u8], asset: Option<&CompactAsset>, asset_name: &s
     };
     if old.asset_flags != 0 {
         bail!("rebase: the piece already shares asset table {:?}", old.asset_name);
+    }
+    if old.zonal.is_some() || old.skinned {
+        bail!("rebase: a zonal or skinned compact tier (write it again with usd-athc)");
     }
     let node_bytes = match version {
         1 => V1_NODE_BYTES,
@@ -1513,7 +1808,9 @@ pub fn rebase_compact(bytes: &[u8], asset: Option<&CompactAsset>, asset_name: &s
     stats.materials = used_materials.len();
     stats.codebook_entries = if codebook.is_empty() { old.entries() } else { codebook.len() };
     stats.table_bytes = [4 * tables.codebook.len(), 4 * tables.materials.len(), 4 * tables.basis.len()];
-    let compact = CompactPages { tables, pages, heads, stats: stats.clone(), runs: false };
+    // The input's constants (its refractive index) come through.
+    let ior = crate::athc_v3::v3_constants(bytes).map_or(0.0, |c| c.ior);
+    let compact = CompactPages { tables, pages, heads, stats: stats.clone(), runs: false, ior };
     let encodings: Vec<(SectionId, u32)> = layout.sections.iter().map(|s| (s.id, s.encoding)).collect();
     let encoding = move |id: SectionId| encodings.iter().find(|(s, _)| *s == id).map_or(0, |e| e.1);
     let (out, _) = write_v3_paged_compact(&file, &layout.pages, compression, &encoding, None, skeleton.as_ref(), &compact)?;
@@ -1554,6 +1851,8 @@ pub const RUNS_HEAD_WORDS: usize = 5;
 /// runs a node of its cut may need and inflates one run at a time.
 pub fn encode_runs(raw: &[u8], n: usize, run: usize) -> Vec<u8> {
     use miniz_oxide::deflate::compress_to_vec;
+    // A skinned section (thread DD): the skin plane is a GPU plane too.
+    let skinned = raw.len() == n * NODE_BYTES_SKINNED;
     // The traversal's own planes (the positions are in the runs: a reader
     // inflates the runs once as the page lands, for the traversal's input).
     let trav = crate::athc_v3::gzip(&raw[n * GPU_NODE_BYTES..n * (GPU_NODE_BYTES + TRAVERSAL_NODE_BYTES)]);
@@ -1562,9 +1861,9 @@ pub fn encode_runs(raw: &[u8], n: usize, run: usize) -> Vec<u8> {
     let mut ends = Vec::with_capacity(runs);
     for r in 0..runs {
         let (a, m) = (r * run, run.min(n - r * run));
-        let mut planes = Vec::with_capacity(GPU_NODE_BYTES * m);
-        for k in 0..GPU_PLANES {
-            let w = PLANE_WIDTHS[k] as usize;
+        let mut planes = Vec::with_capacity(GPU_NODE_BYTES_SKINNED * m);
+        for k in gpu_planes(skinned) {
+            let w = plane_width(k);
             let at = plane_offset(k, n) + a * w;
             planes.extend_from_slice(&raw[at..at + m * w]);
         }
@@ -1591,7 +1890,13 @@ pub fn decode_runs(container: &[u8]) -> Result<(usize, Vec<u8>)> {
     let (n, run, trav_bytes, runs) = (w(1)? as usize, w(2)? as usize, w(3)? as usize, w(4)? as usize);
     let trav_at = 4 * (RUNS_HEAD_WORDS + runs);
     let trav = crate::athc_v3::gunzip(&container[trav_at..trav_at + trav_bytes])?;
-    let mut raw = vec![0u8; n * NODE_BYTES];
+    // A skinned section's runs hold the skin plane too (48 bytes a node).
+    let payload0 = trav_at + trav_bytes;
+    let skinned = runs > 0 && {
+        let first = decompress_to_vec(&container[payload0..payload0 + w(RUNS_HEAD_WORDS)? as usize]).map_err(|e| anyhow!("CMPC v4: run 0: {e:?}"))?;
+        first.len() == run.min(n) * GPU_NODE_BYTES_SKINNED
+    };
+    let mut raw = vec![0u8; n * node_bytes(skinned)];
     raw[n * GPU_NODE_BYTES..n * GPU_NODE_BYTES + trav.len()].copy_from_slice(&trav);
     let payload = trav_at + trav_bytes;
     let mut from = 0usize;
@@ -1600,8 +1905,8 @@ pub fn decode_runs(container: &[u8]) -> Result<(usize, Vec<u8>)> {
         let planes = decompress_to_vec(&container[payload + from..payload + end]).map_err(|e| anyhow!("CMPC v4: run {r}: {e:?}"))?;
         let (a, m) = (r * run, run.min(n - r * run));
         let mut at = 0;
-        for k in 0..GPU_PLANES {
-            let wd = PLANE_WIDTHS[k] as usize;
+        for k in gpu_planes(skinned) {
+            let wd = plane_width(k);
             let to = plane_offset(k, n) + a * wd;
             raw[to..to + m * wd].copy_from_slice(&planes[at..at + m * wd]);
             at += m * wd;
@@ -1665,13 +1970,13 @@ pub fn convert_runs(bytes: &[u8], run: usize) -> Result<(Vec<u8>, [u64; 2])> {
         let span = b.spans[k4];
         let stored = &bytes[span.offset as usize..][..span.stored as usize];
         let raw = if compression == COMPRESSION_GZIP { gunzip(stored)? } else { stored.to_vec() };
-        if raw.len() != n * NODE_BYTES {
+        if raw.len() != n * NODE_BYTES && raw.len() != n * NODE_BYTES_SKINNED {
             bail!("runs: page {p}: {} bytes for {n} nodes", raw.len());
         }
         let c = encode_runs(&raw, n, run);
         let (_, back) = decode_runs(&c)?;
         let keep = n * (GPU_NODE_BYTES + TRAVERSAL_NODE_BYTES);
-        if back[..keep] != raw[..keep] {
+        if back.len() != raw.len() || back[..keep] != raw[..keep] || back[n * NODE_BYTES..] != raw[n * NODE_BYTES..] {
             bail!("runs: page {p} does not decode to its planes");
         }
         let e = block_index + entry * p + BLOCK_ENTRY_HEAD + BLOCK_ENTRY_PER_SECTION * k4;
@@ -1943,6 +2248,24 @@ mod asset_tests {
         let c = build_compact(&file.chunks, false, &sample_basis(6), o).unwrap();
         let (bytes, _) = write_v3_paged_compact(&file, &paged.rows, COMPRESSION_GZIP, &|_| 1, None, None, &c).unwrap();
         (bytes, c, file)
+    }
+
+    #[test]
+    fn carries_the_refractive_index() {
+        // thread DF: a solid glass's index in the header's constants, the
+        // rest of the file read as before (and after the runs container).
+        let (paged, file) = crate::athc_pages::tests::sample_relit_paged(3000, 1024);
+        let mut c = build_compact(&file.chunks, false, &sample_basis(6), &CompactOptions::default()).unwrap();
+        let (plain, _) = write_v3_paged_compact(&file, &paged.rows, COMPRESSION_GZIP, &|_| 1, None, None, &c).unwrap();
+        assert_eq!(crate::athc_v3::v3_constants(&plain), None);
+        c.ior = 1.5;
+        let (glass, _) = write_v3_paged_compact(&file, &paged.rows, COMPRESSION_GZIP, &|_| 1, None, None, &c).unwrap();
+        assert_eq!(crate::athc_v3::v3_constants(&glass).map(|k| k.ior), Some(1.5));
+        let (a, b) = (parse_v3(&plain).unwrap(), parse_v3(&glass).unwrap());
+        assert_eq!((a.sections, a.pages.len()), (b.sections, b.pages.len()));
+        assert_eq!(nodes(&plain, None), nodes(&glass, None));
+        let (runs, _) = convert_runs(&glass, 64).unwrap();
+        assert_eq!(crate::athc_v3::v3_constants(&runs).map(|k| k.ior), Some(1.5));
     }
 
     fn nodes(bytes: &[u8], asset: Option<&CompactAsset>) -> Vec<CompactNode> {
@@ -2223,5 +2546,37 @@ mod runs_tests {
             }
         }
         assert_eq!(&out[..64], &bytes[..64]);
+    }
+}
+
+#[cfg(test)]
+mod skin_zonal_tests {
+    use super::*;
+
+    #[test]
+    fn zonal_and_skin_codes_round_trip() {
+        let scale = [0.34, 0.37, 0.23];
+        let v = [0.25, 0.75, 0.2, -0.1, 0.05, 0.9, 0.1, 0.01, 0.3, -0.2];
+        let back = decode_zonal(encode_zonal(&v, &scale), &scale);
+        for k in 0..10 {
+            let step = if k % 5 < 2 { 1.0 / 1023.0 } else if k % 5 == 2 { scale[0] / 1023.0 } else { scale[k % 5 - 2] / 255.0 };
+            assert!((back[k] - v[k]).abs() <= 0.51 * step + 1e-7, "value {k}: {} against {}", back[k], v[k]);
+        }
+        let words: Vec<u32> = [(588, 0.6), (3, 0.3), (17, 0.1), (0, 0.0)]
+            .iter()
+            .map(|&(j, w): &(u32, f32)| crate::athc_skin::pack_influence(j, (w * 65535.0).round() as u32))
+            .collect();
+        let g = [crate::athc::pack_halves(12.5, -3.0), crate::athc::pack_halves(0.25, 0.0), crate::athc::pack_halves(-40.0, 1.0)];
+        let (s, back) = decode_skin(encode_skin(&words, &g).unwrap());
+        let want = [12.5, -3.0, 0.25, 0.0, -40.0, 1.0];
+        for k in 0..6 {
+            assert!((back[k] - want[k]).abs() <= 40.0 * 1.091 / 254.0 + 1e-6, "gradient {k}: {} against {}", back[k], want[k]);
+        }
+        assert_eq!([s[0].0, s[1].0, s[2].0], [588, 3, 17]);
+        let sum: f32 = s.iter().map(|x| x.1).sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!((s[0].1 - 0.6).abs() < 1.0 / 255.0 && (s[2].1 - 0.1).abs() < 1.0 / 255.0 && s[3].1 == 0.0);
+        let none = decode_skin(encode_skin(&[0, 0, 0, 0], &[]).unwrap()).0;
+        assert!(none.iter().all(|x| x.1 == 0.0));
     }
 }

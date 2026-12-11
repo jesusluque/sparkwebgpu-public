@@ -4,7 +4,7 @@ On the WebGPU backend, a `.athc` written by athenea can be drawn the way athenea
 
 ```js
 import { PagedSplats, SplatMesh, SparkRenderer } from "@sparkjsdev/spark";
-import { fx, plugins, atheneaRasterPlugin, atheneaOutputPlugin } from "@sparkjsdev/spark/webgpu";
+import { fx, plugins, atheneaRasterPlugin, atheneaOutputPlugin } from "sparkwebgpu/webgpu";
 
 const spark = new SparkRenderer({ renderer, pagedExtSplats: true });
 const mesh = new SplatMesh({ url, paged: new PagedSplats({ rootUrl: url, athcKeepLinear: true }) });

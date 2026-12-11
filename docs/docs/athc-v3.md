@@ -319,7 +319,8 @@ influences) and `skinGradients` (u32 × gradientWords); `athc_skeleton()`
 [athenea skinning](webgpu-athenea-skin.md).
 
 Paged (`PagedSplats`), a skinned cloud is drawn in its bind pose for now:
-`SKIN` is not fetched with the pages. `SKIN` takes any encoding (`athc-convert
+`SKIN` is not fetched with the pages. The compact tier carries its own skin
+and is posed (below: a skinned compact tier). `SKIN` takes any encoding (`athc-convert
 --planes` keeps the skeleton: `write_v3_smallest_with`), and `file_bytes`
 counts the skeleton blob.
 
@@ -661,7 +662,16 @@ eps, rho        f16 each (lo, hi planes): LODE's bounds; 0 for a leaf
   and materials offsets);
 - **the piece's tables** after the page table (offset u64 and bytes at
   header byte 192, the version at 204, the header 208 bytes): `CMPT` v2, 24
-  fixed words then the plane widths:
+  fixed words then the plane widths;
+- **the cloud's constants** (thread DF), when the section table starts at
+  224 or later: 16 bytes at header byte 208, `"CNST"`, the cloud's
+  refractive index (f32; athenea's constant `athenea:splat:ior`, 1.5 for a
+  cloud with transmission and none, 0 for none), 2 x 0. `usd-athc --tree
+  --compact-basis` writes them for a cloud with an index; `athc-convert
+  --compact-runs` and `--compact-rebase` keep them; an older reader skips
+  them (it finds the section table where the header says). The site's
+  player takes a solid glass's index from them (`compactIorOf`) unless the
+  set or the URL names one. The piece's tables:
 
 ```text
 0 "CMPT"  1 version 2  2 node bytes (56)  3 planes (31)  4 head words (12)
@@ -947,6 +957,72 @@ inline), `readAthcLayout` parses in a loader worker and the page's own
 WASM instance is made on first use only, and the compact streamer keeps
 the pages' CMPC spans and heads in typed arrays (the layout's blocks and
 the rows' heads go).
+
+#### A skinned compact tier: zonal and skin (thread DD)
+
+athenea's skinned clouds (the sparrow) carry a ZONAL transfer (two lobes
+in each gaussian's own frame, 10 values; no indirect half, no field) and
+64 shadow bits in that frame, and a skin a node. `usd-athc --tree tree.usdc
+out.athc --pages --compact-zonal [--pose-clips dir] [--compact-centroids
+4096]` writes them into the compact tier; `CMPT` says so in its flags:
+
+- **`TABLE_ZONAL` (64)**: no basis, no clusters; the cluster plane is 0
+  and the three weights planes hold the lobes (`athc_compact::encode_zonal`,
+  96 bits: each lobe's octahedral axis 10 + 10 bits, z0 10 bits in [0,
+  s0], z1 and z2 9 bits signed in [-s1, s1], [-s2, s2]; `CMPT` words 21-23
+  the scales s0..s2, each band's largest). The shadow dictionary's entries
+  hold the 64 bits in their first two words (k-means over the nodes as
+  before; 4096 entries for the sparrow: mean Hamming 2.1 of 64).
+  compact.slang (`kCompactZonal`) turns the lobes with the drawn frame into
+  the nine harmonics (`zonalFrame`, as `splatTransferFrame`), the body
+  against the sky's, the sun through the bits (`splatSunOpen`), then
+  `relitCompact` without cells or field: relitByDome's zonal branch.
+- **`TABLE_SKINNED` (128)**: a 40th plane after the v3 planes, 16 bytes a
+  node (`NODE_BYTES_SKINNED` 80; the GPU's 56): four joints of 10 bits
+  (bits 0-39; 1023 none), three weights of 8 bits (40-63; the fourth 255 less
+  their sum, rounded by their running sum), then the weights' gradients
+  (athenea's `jointWeightGradients`, the first three joints' d w / d u and
+  d w / d v; the fourth's their negated sum) as six s8 over the node's scale
+  2^((code - 128) / 8), code in byte 14 (0: none). Merges carry athenea's
+  mass-summed, top-4, renormalised skin. CMPC v4 runs hold the skin plane
+  among the GPU's (56 bytes a node); a node-pool record is then 15 words
+  (the skin at byte 40, the origin last).
+
+The skeleton is the file's `ATSK` (with the file's own clip); other clips
+are ATCL files. A reader posts each frame's joints
+(`CompactRelitPath.setSkin(compactSkinRows(atheneaSkinPose(skeleton, clip,
+t), skeleton.geomBind))`: geomBindTransform times skinningXforms, 3 x 4 rows
+a joint, after the projections in the frame buffer); compact.slang
+(`kCompactSkinned`) poses each node before the cull: athenea's splat_skin
+(the linear blend of the centre, the blend's whole Jacobian with the
+gradients for the frame, the turned normal), no buffer more.
+
+**The traversal over poses.** The cut is chosen on the bind-pose tree, so
+`usd-athc` widens every node's sphere (LODE's rho) to hold its subtree in
+every sampled pose of the file's clip and of `--pose-clips`
+(`athc_skin::widen_for_poses`: per pose the hierarchy's radii rebuilt about
+the posed centres, rho' = max(rho, max over poses |posed - stored| + posed
+radius)), so the bind-pose test refines whatever the posed tree's test
+would; the page boxes (the parents' spheres) follow. The sparrow over its
+12 clips' 568 poses: mean +6.5 cm, at most 24.7 cm (the clips travel);
+at its default view, tau 1: 953k nodes drawn and 788 pages needed against
+909k and 755 unwidened (+5 %). A skinned asset's streamer turns off the
+bind-pose culls (back-face cones, occlusion masks, the frustum).
+
+Zonal lobes and shadow bits are in the gaussian's frame, so the import's
+axis turn (`normal_third`, and `orient_merged`) now turns them with it
+(`athc_build::turn_zonal_lobes`, `turn_frame_bits`); before, 463 807 of the
+sparrow tree's nodes kept lobes for the old axes.
+
+Measured (test/gpu/compactSkin.test.ts, compactSkinPages.test.ts): a
+synthetic skinned zonal cloud against today's skin + relight plugins on
+the same values, per-splat colour relMSE 4e-6 bind, 1-2e-4 posed (today's
+path packs the posed frame into ext again); the published sparrow's leaves
+(1.1M, 609 joints) images 7-10e-5 posed, 2e-5 bind; athenea's paged tree
+(3.0M nodes, 1005 pages, its cut at tau 0.25 px, 1.2M) streamed through
+the page pool or the node pool against today's path on the same nodes
+from tiers 1-3: 0.8-3.2e-3, mean ratio 1.004-1.008. Without the gradients
+the posed sparrow is off by relMSE 1.5-2e-2.
 
 ### The curvature (`CURV`)
 

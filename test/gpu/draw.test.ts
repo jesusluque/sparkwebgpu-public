@@ -40,25 +40,33 @@ describe.skipIf(!device)("splat_draw.slang", () => {
   });
 
   async function render(
-    splatList: { center: number[]; scale: number; rgba: number[] }[],
+    splatList: {
+      center: number[];
+      scale: number | number[];
+      quat?: number[];
+      rgba: number[];
+    }[],
     ordering: number[],
   ): Promise<Float32Array> {
     const a = new Uint32Array(splatList.length * 4);
     const b = new Uint32Array(splatList.length * 4);
     splatList.forEach((s, i) => {
+      const scales =
+        typeof s.scale === "number" ? [s.scale, s.scale, s.scale] : s.scale;
+      const quat = s.quat ?? [0, 0, 0, 1];
       encodeExtSplat(
         [a, b],
         i,
         s.center[0],
         s.center[1],
         s.center[2],
-        s.scale,
-        s.scale,
-        s.scale,
-        0,
-        0,
-        0,
-        1,
+        scales[0],
+        scales[1],
+        scales[2],
+        quat[0],
+        quat[1],
+        quat[2],
+        quat[3],
         s.rgba[3],
         s.rgba[0],
         s.rgba[1],
@@ -183,6 +191,58 @@ describe.skipIf(!device)("splat_draw.slang", () => {
     expect(worst).toBeLessThan(2e-3);
     expect(pixel(px, 0, 0)[3]).toBe(0);
   });
+
+  // A long thin splat turned off the axes: its 2D covariance's eigenvectors
+  // and its smaller eigenvalue without cancellation (Spark #486). Both
+  // branches of the axis: the long side nearer x, and nearer y.
+  it.each([30, 120, -75])(
+    "draws a long thin splat turned %i degrees with its footprint",
+    async (degrees) => {
+      const z = 5;
+      const focal = (0.5 * SIZE) / Math.tan(FOV_Y / 2);
+      // 200 px along, a variance of 0.3 px^2 across.
+      const along = (200 * z) / focal;
+      const across = (Math.sqrt(0.3) * z) / focal;
+      const theta = (degrees * Math.PI) / 180;
+      const px = await render(
+        [
+          {
+            center: [0, 0, -z],
+            scale: [along, across, across],
+            quat: [0, 0, Math.sin(theta / 2), Math.cos(theta / 2)],
+            rgba: [1, 1, 1, 1],
+          },
+        ],
+        [0],
+      );
+      const v1 = 200 ** 2;
+      const v2 = 0.3;
+      const a0 = Math.sqrt((v1 * v2) / ((v1 + BLUR) * (v2 + BLUR)));
+      let worst = 0;
+      let peak = 0;
+      for (let y = 8; y < 56; y++) {
+        for (let x = 8; x < 56; x++) {
+          const dx = x + 0.5 - SIZE / 2;
+          // Pixel rows run down, the view's y up.
+          const dy = -(y + 0.5 - SIZE / 2);
+          const par = dx * Math.cos(theta) + dy * Math.sin(theta);
+          const perp = -dx * Math.sin(theta) + dy * Math.cos(theta);
+          const z2 = (par * par) / (v1 + BLUR) + (perp * perp) / (v2 + BLUR);
+          const e = z2 > MAX_STD_DEV ** 2 ? 0 : a0 * Math.exp(-0.5 * z2);
+          const alpha = pixel(px, x, y)[3];
+          peak = Math.max(peak, alpha);
+          // The cut's own edge aside (a pixel either side of it).
+          if (Math.abs(z2 - MAX_STD_DEV ** 2) > 1.5) {
+            worst = Math.max(worst, Math.abs(alpha - e));
+          }
+        }
+      }
+      expect(peak).toBeGreaterThan(0.6);
+      // The ext splat's quaternion is quantised (a turn of ~1e-3 rad, which
+      // moves a line this thin by a few hundredths of a pixel at its ends).
+      expect(worst).toBeLessThan(1.5e-2);
+    },
+  );
 
   it("draws nothing for splats behind the camera or empty ordering slots", async () => {
     const px = await render(

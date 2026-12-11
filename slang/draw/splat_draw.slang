@@ -109,7 +109,17 @@ bool layerDrops(float markedAlpha) {
 // The stages as plain functions, for draw variants to call (slangc hangs
 // calling an entry point from another).
 SplatVertex computeSplatVertex(uint vertexId, uint instanceId) {
+    float4 clipCenter;
+    float3 viewCenter;
+    return computeSplatVertex(vertexId, instanceId, clipCenter, viewCenter);
+}
+
+// The same, with the splat's centre in clip and view space (the motion
+// entries'); clipCenter.w is 0 where nothing is drawn.
+SplatVertex computeSplatVertex(uint vertexId, uint instanceId, out float4 clipCenter, out float3 viewCenter) {
     SplatVertex o = emptySplatVertex();
+    clipCenter = float4(0.0);
+    viewCenter = float3(0.0);
     uint splatIndex = ordering[instanceId];
     if (splatIndex == 0xffffffffu) {
         return o;
@@ -119,6 +129,8 @@ SplatVertex computeSplatVertex(uint vertexId, uint instanceId) {
     if (!projectSplat(splatIndex, s)) {
         return o;
     }
+    clipCenter = s.clipCenter;
+    viewCenter = s.viewCenter;
     o.rgba = markedRgba(s);
     if (layerDrops(o.rgba.a)) {
         o.rgba = float4(0.0);
@@ -299,4 +311,103 @@ float4 splatFragment(VertexOut v) : SV_Target {
         discard;
     }
     return computeSplatFragment<SPLAT_BLEND>({ v.position, v.rgba, v.splatUv, v.adjustedStdDev, v.splatIndex, v.surfelX, v.surfelY, v.surfelW });
+}
+
+// ------------------------------------------------------------ motion
+//
+// The splats' motion layer (src/webgpu/MotionVectors.ts, for temporal
+// anti-aliasing): a second colour target where each splat writes where its
+// centre was in the previous frame, from where it is now, in pixels (y up),
+// blended as its light is (premultiplied "over", back to front):
+// rgb = (motion * a, 0), alpha a. The layer's RG over its A is then the
+// coverage-weighted motion of the splats seen through the pixel.
+//
+// The previous position: this frame's view-space centre through the
+// previous camera (fromView), or, where splats move on their own
+// (objectMotion: a skinned wing, a moved mesh), the previous centre
+// motion_prev.slang wrote for the accumulator slot, in render space,
+// through the previous camera (fromRender). Both against the previous
+// frame's unjittered projection; this frame's centre loses its jitter.
+
+struct MotionParams {
+    float4 fromView0;   // this frame's view space to the previous clip, columns
+    float4 fromView1;
+    float4 fromView2;
+    float4 fromView3;
+    float4 fromRender0; // render space to the previous clip, columns
+    float4 fromRender1;
+    float4 fromRender2;
+    float4 fromRender3;
+    float2 jitterNdc;   // this frame's jitter, NDC
+    float2 halfSize;    // half the target, px
+    uint objectMotion;  // motionPrev holds this frame's previous centres
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+ConstantBuffer<MotionParams> motionParams;
+StructuredBuffer<float4> motionPrev;
+
+// A splat's motion in px (y up), or far off the picture where its previous
+// place is behind the eye.
+float2 splatMotion(uint splatIndex, float4 clipCenter, float3 viewCenter) {
+    if (clipCenter.w <= 0.0) {
+        return float2(0.0);
+    }
+    float4 prev;
+    if (motionParams.objectMotion != 0u) {
+        const float3 r = motionPrev[splatIndex].xyz;
+        prev = motionParams.fromRender0 * r.x + motionParams.fromRender1 * r.y + motionParams.fromRender2 * r.z + motionParams.fromRender3;
+    } else {
+        prev = motionParams.fromView0 * viewCenter.x + motionParams.fromView1 * viewCenter.y + motionParams.fromView2 * viewCenter.z +
+               motionParams.fromView3;
+    }
+    if (prev.w <= 1.0e-6) {
+        return float2(1.0e5);
+    }
+    const float2 now = clipCenter.xy / clipCenter.w - motionParams.jitterNdc;
+    return (prev.xy / prev.w - now) * motionParams.halfSize;
+}
+
+struct VertexOutMotion {
+    float4 position : SV_Position;
+    nointerpolation float4 rgba : COLOR0;
+    float2 splatUv : TEXCOORD0;
+    nointerpolation float adjustedStdDev : TEXCOORD1;
+    nointerpolation uint splatIndex : TEXCOORD2;
+    float3 viewRay : TEXCOORD3;
+    nointerpolation float viewDepth : TEXCOORD4;
+    nointerpolation float3 surfelX : TEXCOORD5;
+    nointerpolation float3 surfelY : TEXCOORD6;
+    nointerpolation float3 surfelW : TEXCOORD7;
+    nointerpolation float2 motion : TEXCOORD8;
+};
+
+[shader("vertex")]
+VertexOutMotion splatVertexMotion(uint vertexId: SV_VertexID, uint instanceId: SV_InstanceID) {
+    float4 clipCenter;
+    float3 viewCenter;
+    SplatVertex s = computeSplatVertex(vertexId, instanceId, clipCenter, viewCenter);
+    float2 ndc = s.position.xy / s.position.w;
+    float3 viewRay = float3(ndc.x / params.proj0.x, ndc.y / params.proj1.y, -1.0);
+    const float2 motion = splatMotion(s.splatIndex, clipCenter, viewCenter);
+    return { s.position, s.rgba, s.splatUv, s.adjustedStdDev, s.splatIndex, viewRay, s.position.w, s.surfelX, s.surfelY, s.surfelW, motion };
+}
+
+struct FragmentOutMotion {
+    float4 color : SV_Target0;
+    float4 motion : SV_Target1;
+};
+
+[shader("fragment")]
+FragmentOutMotion splatFragmentMotion(VertexOutMotion v) {
+    if (hasFlag(DRAW_DISK_CLIP) && params.diskCenter.w != 0.0 && diskClipped(v.viewRay, v.viewDepth)) {
+        discard;
+    }
+    const float4 c = computeSplatFragment<SPLAT_BLEND>({ v.position, v.rgba, v.splatUv, v.adjustedStdDev, v.splatIndex, v.surfelX, v.surfelY, v.surfelW });
+    // The splat's share of the pixel, as its light's (c.a: 0 for an
+    // additive one, which covers nothing).
+    FragmentOutMotion o = { c, float4(v.motion * c.a, 0.0, c.a) };
+    return o;
 }

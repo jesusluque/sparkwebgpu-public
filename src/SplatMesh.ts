@@ -376,6 +376,7 @@ export class SplatMesh extends SplatGenerator {
       this.splats = this.packedSplats;
     } else {
       this.packedSplats = new PackedSplats();
+      this.splats = this.packedSplats;
     }
 
     this.editable = options.editable ?? true;
@@ -661,7 +662,12 @@ export class SplatMesh extends SplatGenerator {
       }
     }
 
-    this.splats?.forEachSplat(callback);
+    // A mesh loaded with LoD and without nonLod has its splats only in
+    // lodSplats, which is what update() draws.
+    const splats = this.splats?.getNumSplats()
+      ? this.splats
+      : (this.packedSplats?.lodSplats ?? this.extSplats?.lodSplats);
+    splats?.forEachSplat(callback);
     const box = new THREE.Box3(minVec, maxVec);
     return box;
   }
@@ -1090,7 +1096,9 @@ export class SplatMesh extends SplatGenerator {
       const splatEncoding =
         (paged
           ? this.paged?.splatEncoding
-          : this.packedSplats?.splatEncoding) ?? DEFAULT_SPLAT_ENCODING;
+          : indices
+            ? this.packedSplats?.lodSplats?.splatEncoding
+            : this.packedSplats?.splatEncoding) ?? DEFAULT_SPLAT_ENCODING;
       for (let base = 0; base < numSplats; base += bufferSize) {
         const count = Math.min(bufferSize, numSplats - base);
         if (!indices) {

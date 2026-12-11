@@ -23,6 +23,20 @@ export function compactPlaneOffset(k: number, n: number) {
 
 /** Words a node record: the GPU's 40 bytes, then its origin word. */
 export const NODE_RECORD_WORDS = 11;
+/**
+ * A skinned pool's record (thread DD): the GPU's 40 bytes, the skin plane's
+ * 16 (at byte 40), then the origin word.
+ */
+export const NODE_RECORD_WORDS_SKINNED = 15;
+/** The skin plane in a CMPC section (plane 39) and in a record (byte 40). */
+export const SKIN_PLANE = 39;
+export const SKIN_BYTES = 16;
+export const SKIN_RECORD_AT = 40;
+
+/** Words a record of a pool, skinned or not. */
+export function nodeRecordWords(skinned: boolean) {
+  return skinned ? NODE_RECORD_WORDS_SKINNED : NODE_RECORD_WORDS;
+}
 
 /**
  * The GPU planes (compactPages GPU_PLANES' order, plane k of a CMPC section)
@@ -47,7 +61,10 @@ export const RECORD_FIELDS: [name: string, plane: number, at: number][] = [
   ["cluster", 10, 39],
 ];
 
-/** A run's planes (inflated): plane k of a run of m nodes at prefix(k) x m. */
+/**
+ * A run's planes (inflated): plane k of a run of m nodes at prefix(k) x m;
+ * a skinned run's skin plane after the 15 (at 40 m: offs[15]).
+ */
 export function runPlaneOffsets(m: number) {
   const offs: number[] = [];
   let at = 0;
@@ -55,6 +72,7 @@ export function runPlaneOffsets(m: number) {
     offs.push(at);
     at += COMPACT_PLANE_WIDTHS[k] * m;
   }
+  offs.push(at);
   return offs;
 }
 
@@ -73,7 +91,9 @@ export function packRunRecords(
   first: number | ArrayLike<number>,
 ) {
   const offs = runPlaneOffsets(m);
-  const R = NODE_RECORD_WORDS * 4;
+  // A skinned run (thread DD) holds the skin plane after the GPU's 40 bytes.
+  const skinned = planes.length >= (40 + SKIN_BYTES) * m;
+  const R = nodeRecordWords(skinned) * 4;
   const F = RECORD_FIELDS.length;
   // Each field's source plane start, width, and offset in the record.
   const src = new Int32Array(F);
@@ -103,11 +123,17 @@ export function packRunRecords(
         }
       }
     }
+    if (skinned) {
+      const from = offs[15] + j * SKIN_BYTES;
+      for (let b = 0; b < SKIN_BYTES; b++)
+        out[at + SKIN_RECORD_AT + b] = planes[from + b];
+    }
     const origin = (page + (base + j) * 65536) >>> 0;
-    out[at + 40] = origin & 0xff;
-    out[at + 41] = (origin >>> 8) & 0xff;
-    out[at + 42] = (origin >>> 16) & 0xff;
-    out[at + 43] = (origin >>> 24) & 0xff;
+    const o = R - 4;
+    out[at + o] = origin & 0xff;
+    out[at + o + 1] = (origin >>> 8) & 0xff;
+    out[at + o + 2] = (origin >>> 16) & 0xff;
+    out[at + o + 3] = (origin >>> 24) & 0xff;
   }
 }
 

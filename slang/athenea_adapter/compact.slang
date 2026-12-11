@@ -62,6 +62,14 @@
 //                            rec2  sigma2 (half), alpha (half; negative: LoD opacity)
 //                            rec3  colour, linear RGB9E5
 //   atheneaCompactVertex / atheneaCompactFragment   the quads, premultiplied
+//
+// COMPACT_COMPUTE_ONLY (thread DH; tools/slang-build/compute-only-check.mjs):
+// for a compute-only host (openFXplayer for Argonaut, Metal/CUDA), compiled
+// with -DCOMPACT_COMPUTE_ONLY. It leaves out the raster entries, the env
+// atlas (its texture, sampler and atheneaCompactEnvAtlas: the shade reads
+// envTexels) and the motion block (its cbuffer and entries), and declares
+// compactParams in compact_params.slang, after every buffer. The host's
+// rasterizer calls compact_draw.slang's functions, as the entries here do.
 module compact;
 
 import core.math;
@@ -74,6 +82,16 @@ import athenea.light.environment;
 import athenea.material.microfacet;
 import athenea.scene.splat_encoding;
 import core.bindings;
+import athenea_adapter.compact_draw;
+// Last: under COMPACT_COMPUTE_ONLY it declares compactParams, which is then
+// laid out after every buffer, the imported ones included (iesRecords and
+// iesValues, athenea/light/lights.slang's, unused here): a compute-only host
+// binds the buffers in order and the cbuffer after them. Slang lays out the
+// direct imports' globals in import order, so lights is named just before.
+#ifdef COMPACT_COMPUTE_ONLY
+import athenea.light.lights;
+#endif
+import athenea_adapter.compact_params;
 
 public static const uint kCompactChunk = 8192;
 public static const uint kCompactChunkWords = 12;
@@ -86,8 +104,6 @@ public static const uint kCompactSunWords = 8;          // the sun after the pro
 public static const uint kCompactWorkgroup = 256;
 public static const uint kCompactRounds = 4;           // slots a thread (the sort's TILE / 256)
 public static const uint kCompactDispatchRow = 65535u * 256u;
-public static const float kCompactCentreOffset = 1024.0;
-public static const float kCompactCentreScale = 16.0;
 public static const float kCompactCurvatureFloor = 0.01;
 public static const uint kCompactKeyBits = 24;
 
@@ -144,73 +160,46 @@ public static const uint kCompactLoadFading = 0x40000000u;
 public static const uint kCompactLoadTicks = 32u;
 public static const uint kCompactLoadFadeTicks = 16u;
 public static const uint kCompactNone = 0xFFFFFFFFu;
-
-public struct CompactParams {
-    public uint  count;
-    public uint  flags;
-    public uint  slotNodes;    ///< paged: gaussians a slot (0: one resident cloud)
-    public uint  slotWords;    ///< paged: words a slot
-    public uint  slotsBase;    ///< paged: the first slot, words
-    public uint  chunkTable;   ///< words, kCompactChunkWords a chunk
-    public uint  pieceTable;   ///< words, a piece's codebook start (words)
-    public uint  posX;         ///< plane starts, words
-    public uint  posY;
-    public uint  posZ;
-    public uint  albedo;
-    public uint  opacity;
-    public uint  scale;
-    public uint  rotation;
-    public uint  normal;
-    public uint  curvature;
-    public uint  material;
-    public uint  cluster;
-    public uint  weights;      ///< three planes, weightsStride words apart
-    public uint  weightsStride;
-    public uint  shadow;
-    public uint  materials;    ///< the material table, words
-    public uint  basis;        ///< athenea's basis, f16, words
-    public uint  clusters;
-    public uint  tableBase;    ///< the projections in compactFrame, words
-    public uint  envBaseSide;
-    public uint  capacity;     ///< sort slots
-    public uint  normalBits;   ///< bits an axis of the octahedral normal (8, 12, 16)
-    public uint  weightBits;   ///< bits a CPCA weight: 8, or 4 (a word a block: q8 = round(q4 x 127 / 7))
-    public float ior;
-    public float footprint;
-    public float footprintClamp;
-    public float glassCover;
-    public float minAlpha;
-    public float blurAmount;
-    public float maxStdDev;
-    public float maxPixelRadius;
-    public float minPixelRadius;
-    public float clipXY;
-    public float near;
-    public float far;
-    public float falloff;
-    public float keyScale;     ///< (2^24 - 1) / the farthest distance sorted
-    public float cullFacing;   ///< kCompactCullBacks: the cosine below which a back is culled
-    public float sheetFade;    ///< a thin sheet's floor after the AA blur, faded under A0 px^2 (0: unfaded); < 0: floored before the blur (CN's)
-    public uint  drawList;     ///< kCompactDrawList: the list's start in compactFrame, words (count entries)
-    public uint  nodeWords;    ///< node pool (thread CT): words a node record (0: planes); the plane uniforms are then bytes in the record
-    public uint  headTable;    ///< node pool: the pages' heads, words (kCompactHeadWords a page)
-    public float sharpMinPx;   ///< kCompactSharp: the smallest footprint (major deviation, px) shaded per pixel
-    public float sharpFlatTexels; ///< kCompactSharp: a lobe whose mirror turns less than this many sky texels over the footprint is read once
-    public float reflectMinPx; ///< a footprint under it (major deviation, px) reads its reflected field band-limited
-    public uint  reflectSubTerms; ///< ...to this many of its 16 coefficients (1: the mean, 4: degree 1, 9: degree 2)
-    public float4 row0;        ///< the cloud to athenea's stage, rows of a 3x4
-    public float4 row1;
-    public float4 row2;
-    public float4 eyeObject;   ///< the eye in the cloud's space
-    public float4 eyeWorld;    ///< the eye in the stage
-    public float4 eyeField;    ///< the eye the reflected field is read for (eyeWorld; another for staleness checks)
-    public float4 view0;       ///< the cloud to the eye's (x right, y up, z depth ahead), rows
-    public float4 view1;
-    public float4 view2;
-    public float4 focal;       ///< pixels: focal x, focal y (negative: rows go down), centre x, centre y
-    public float4 viewport;    ///< width, height; checks: z coatFloor, w debugBits
-    public float4 loadFx;      ///< kCompactLoadFx: the largest block (px), its scale (0..1), the tint (0..1, its progress in), now (ticks, mod 64)
-};
+/// A ZONAL TRANSFER (thread DD, a skinned cloud's): athenea's two lobes in
+/// the gaussian's own frame, in the weights planes (96 bits: the axes 10 + 10
+/// bits a lobe, z0 10 bits in [0, zonalScale.x], z1 and z2 9 bits signed in
+/// [-zonalScale.y, .y], [-.z, .z]; rust athc_compact encode_zonal), and its
+/// 64 shadow bits (the same frame) in the dictionary entry's first two words.
+/// No CPCA: the body is the lobes' nine harmonics against the sky's.
+public static const uint kCompactZonal = 16384u;
+/// SKINNED (thread DD): each gaussian's skin -- four joints of 10 bits,
+/// three weights of 8 (the fourth 255 less their sum), the weights' six
+/// gradients as s8 over a power-of-two scale -- in the skin plane (16 B),
+/// posed by this frame's joints (12 floats a joint in compactFrame at
+/// skinXforms: the 3 x 4 rows of geomBind x skinningXforms, vectors on the
+/// right) before anything reads it: linear blend skinning of the centre and
+/// of the frame by the blend's whole Jacobian (athenea_adapter/skin.slang),
+/// the stored normal turned by the blend.
+public static const uint kCompactSkinned = 32768u;
+public static const uint kCompactSkinNoJoint = 1023u;
+/// The sky seen THROUGH a transmitting splat out of the colour (for a
+/// renderer that refracts its own image in screen space, openFXplayer's
+/// Argonaut): the shade writes, per drawn slot, two words in shadeAux after
+/// the sharp records (throughAt): the factor that multiplies the sky's
+/// radiance along the way out (packRgb9e5, linear, scaled with the colour)
+/// and that way out in the world (octEncode, unorm16 x2: x low, y high);
+/// the colour then leaves that sky out. Zero factor: nothing behind to add.
+/// The way out is lensExit (a solid with its curvature), bentThrough (a
+/// solid without), or straight through (-wo, a sheet or ior 1). The
+/// diffuse fallback of a cloud without the field stays in the colour.
+public static const uint kCompactThroughOut = 65536u;
+/// The dome prepared once in its own frame (envTexels, envSh, envSun as
+/// AtheneaSky leaves them, unturned and at intensity 1): its turn and
+/// intensity are uniforms (compactParams.domeRow0..2, stage to dome, and
+/// domeRow0.w), applied where the sky is read: the texels and the atlas at
+/// the turned direction, the sun turned (the project pass's copy), the 16
+/// harmonics turned by the project pass (each cluster's thread, exactly, by
+/// a degree-7 quadrature) with a copy after the sun for the shade
+/// (kCompactDomeShWords more in compactFrame: the joints after them), the
+/// sharp records' mirrors in the dome's frame, everything times the
+/// intensity. kCompactThroughOut's way stays in the stage.
+public static const uint kCompactDomeTurn = 131072u;
+public static const uint kCompactDomeShWords = 64u;
 
 StructuredBuffer<uint>              compactData;
 StructuredBuffer<uint>              compactFrame;
@@ -239,12 +228,24 @@ StructuredBuffer<uint>              sharpIn;   ///< the same buffer, read by the
 /// in two samples instead of decoding eight texels (atheneaCompactEnvAtlas
 /// fills it when the dome changes): level 0 at the origin, the others down a
 /// column to its right.
+#ifndef COMPACT_COMPUTE_ONLY
 [format("rgba16f")] WTexture2D<float4> envAtlasOut;
 [Filterable] Texture2D<float4>         envAtlas;
 SamplerState                           envAtlasSampler;
+#endif
 
 /// Where slot `slot`'s sharp records are in shadeAux / sharpIn (words).
 uint sharpAt(uint slot) { return 2u * kCompactBins + compactParams.capacity + 5u * slot; }
+/// kCompactThroughOut: where slot `slot`'s two through words are in shadeAux
+/// (after every slot's sharp records: shadeAux holds sharpAt(capacity) +
+/// 2 * capacity words then).
+uint throughAt(uint slot) { return sharpAt(compactParams.capacity) + 2u * slot; }
+void writeThrough(uint slot, float3 weight, float3 way) {
+    const uint at = throughAt(slot);
+    const float2 o = saturate(octEncode(way));
+    shadeAux[at] = packRgb9e5(max(weight, float3(0.0)));
+    shadeAux[at + 1u] = uint(round(o.x * 65535.0)) | (uint(round(o.y * 65535.0)) << 16u);
+}
 void writeSharp(uint slot, uint4 a, uint4 b) {
     const uint at = sharpAt(slot);
     shadeAux[at] = a.x;
@@ -265,12 +266,30 @@ uint4 packSharp(float2 at, float2 sx, float2 sy, float coatW, float coatR, float
     polish = packRgb9e5(max(polishW, float3(0.0)));
     return uint4(a.x | (a.y << 16u), packHalves(sx.x, sx.y), packHalves(sy.x, sy.y), w);
 }
+#ifndef COMPACT_COMPUTE_ONLY
 ConstantBuffer<CompactParams>       compactParams;
+#endif
 
 bool hasFlag(uint f) { return (compactParams.flags & f) != 0u; }
 
-float2 unpackHalves(uint w) { return float2(lowHalf(w), highHalf(w)); }
+/// kCompactDomeTurn: a stage direction in the dome's frame, and the dome's
+/// intensity (identity and 1 without the flag).
+float3 toDome(float3 d) {
+    if (!hasFlag(kCompactDomeTurn)) {
+        return d;
+    }
+    return float3(dot(compactParams.domeRow0.xyz, d), dot(compactParams.domeRow1.xyz, d),
+                  dot(compactParams.domeRow2.xyz, d));
+}
+float3 fromDome(float3 d) {
+    if (!hasFlag(kCompactDomeTurn)) {
+        return d;
+    }
+    return compactParams.domeRow0.xyz * d.x + compactParams.domeRow1.xyz * d.y + compactParams.domeRow2.xyz * d.z;
+}
+float domeIntensity() { return hasFlag(kCompactDomeTurn) ? compactParams.domeRow0.w : 1.0; }
 
+#ifndef COMPACT_COMPUTE_ONLY
 /// Where level `level` starts in the atlas (texels).
 uint2 atlasOrigin(uint level, uint baseSide) {
     if (level == 0u) {
@@ -327,8 +346,12 @@ float3 atlasLevelAt(uint level, float3 dir, uint baseSide) {
     const float3 v11 = atlasTexelAt(level, hi, baseSide);
     return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
-float3 compactEnvRadiance(StructuredBuffer<uint> texels, uint dome, float3 dir, float roughness,
-                          uint baseSide) {
+#endif
+float3 compactEnvRadianceOwn(StructuredBuffer<uint> texels, uint dome, float3 dir, float roughness,
+                             uint baseSide) {
+#ifdef COMPACT_COMPUTE_ONLY
+    return envRadiance(texels, dome, dir, roughness, baseSide);
+#else
     if (!hasFlag(kCompactEnvAtlas) || dome != 0u) {
         return envRadiance(texels, dome, dir, roughness, baseSide);
     }
@@ -337,7 +360,17 @@ float3 compactEnvRadiance(StructuredBuffer<uint> texels, uint dome, float3 dir, 
     const uint hi = min(lo + 1, kEnvLevels - 1);
     const float f = level - float(lo);
     return lerp(atlasLevelAt(lo, dir, baseSide), atlasLevelAt(hi, dir, baseSide), f);
+#endif
 }
+/// The sky along a stage direction (kCompactDomeTurn: turned and scaled).
+float3 compactEnvRadiance(StructuredBuffer<uint> texels, uint dome, float3 dir, float roughness, uint baseSide) {
+    if (!hasFlag(kCompactDomeTurn)) {
+        return compactEnvRadianceOwn(texels, dome, dir, roughness, baseSide);
+    }
+    return compactEnvRadianceOwn(texels, dome, toDome(dir), roughness, baseSide) * domeIntensity();
+}
+
+#ifndef COMPACT_COMPUTE_ONLY
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -358,6 +391,7 @@ void atheneaCompactEnvAtlas(uint3 tid: SV_DispatchThreadID) {
     }
     envAtlasOut.Store(tid.xy, texel);
 }
+#endif
 
 
 
@@ -369,6 +403,21 @@ float4 frameFloat4(uint at) {
 }
 float4 sunDisc() { return frameFloat4(compactParams.tableBase + compactParams.clusters * kCompactProjWords); }
 float3 sunIrradiance() { return frameFloat4(compactParams.tableBase + compactParams.clusters * kCompactProjWords + 4u).rgb; }
+/// The dome's harmonic k in the stage (kCompactDomeTurn: the project pass's
+/// turned, scaled copy after the sun; else envSh as it is).
+float3 domeSh(uint dome, uint k) {
+    if (!hasFlag(kCompactDomeTurn)) {
+        return envSh[dome * kEnvCoefficients + k].rgb;
+    }
+    return frameFloat4(compactParams.tableBase + compactParams.clusters * kCompactProjWords + kCompactSunWords + 4u * k).rgb;
+}
+/// envIrradiance about a stage normal (kCompactDomeTurn: turned, scaled).
+float3 domeIrradiance(uint dome, float3 n) {
+    if (!hasFlag(kCompactDomeTurn)) {
+        return envIrradiance(envSh, dome, n);
+    }
+    return envIrradiance(envSh, dome, toDome(n)) * domeIntensity();
+}
 
 // ---------------------------------------------------------------- the planes
 
@@ -494,6 +543,180 @@ float3 scalesOf(uint i) {
     return s;
 }
 
+// ------------------------------------------------------- the skin (thread DD)
+
+/// Gaussian i's skin plane: four words.
+uint4 skinWordsOf(uint i) {
+    if (compactParams.nodeWords != 0u) {
+        const uint w = recordOf(i) + compactParams.skin / 4u;
+        return uint4(compactData[w], compactData[w + 1u], compactData[w + 2u], compactData[w + 3u]);
+    }
+    uint e;
+    const uint base = planeOf(compactParams.skin, i, e) + 4u * e;
+    return uint4(compactData[base], compactData[base + 1u], compactData[base + 2u], compactData[base + 3u]);
+}
+
+/// athenea splat_skin.slang's kWeightReach: the weights' total change across
+/// one size at most.
+static const float kCompactWeightReach = 0.5;
+
+struct SkinBlend {
+    float3   moved;
+    float3x3 chain;   ///< the blend of the joints' linear parts (geomBind's in them)
+    float3   alongU;  ///< the weights' gradients' terms (skin.slang, 7dff879)
+    float3   alongV;
+};
+
+float skinGradient(uint4 w, uint k) {
+    const uint word = k < 4u ? w.z : w.w;
+    const uint b = (word >> (8u * (k & 3u))) & 0xFFu;
+    const float scale = exp2((float((w.w >> 16u) & 0xFFu) - 128.0) / 8.0);
+    return float(int(b << 24u) >> 24) / 127.0 * scale;
+}
+
+/// skin.slang's blend of gaussian i's joints at its stored centre `c`: the
+/// centre carried, the joints' linear parts blended, and the weights'
+/// gradients' pull along the first two rest axes.
+SkinBlend skinOf(uint i, float3 c) {
+    const uint4 w = skinWordsOf(i);
+    SkinBlend b;
+    b.moved = float3(0.0);
+    b.chain = float3x3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    b.alongU = float3(0.0);
+    b.alongV = float3(0.0);
+    const bool gradients = ((w.w >> 16u) & 0xFFu) != 0u;
+    float2 gradientSum = float2(0.0);
+    float2 gradientReach = float2(0.0);
+    float2 lastGradient = float2(0.0);
+    float total = 0.0;
+    uint given = 0u;
+    [unroll] for (uint k = 0; k < 4u; ++k) {
+        const uint joint = k < 3u ? (w.x >> (10u * k)) & 1023u : (w.x >> 30u) | ((w.y & 0xFFu) << 2u);
+        const uint q = k < 3u ? (w.y >> (8u + 8u * k)) & 0xFFu : 255u - min(given, 255u);
+        given += q;
+        float2 gradient = float2(0.0);
+        if (gradients) {
+            if (k < 3u) {
+                gradient = float2(skinGradient(w, 2u * k), skinGradient(w, 2u * k + 1u));
+                lastGradient -= gradient;
+            } else {
+                gradient = lastGradient;
+            }
+        }
+        const bool pulls = any(gradient != float2(0.0));
+        if (joint == kCompactSkinNoJoint || joint >= compactParams.joints || (q == 0u && !pulls)) {
+            continue;
+        }
+        const uint at = compactParams.skinXforms + 12u * joint;
+        const float4 r0 = frameFloat4(at);
+        const float4 r1 = frameFloat4(at + 4u);
+        const float4 r2 = frameFloat4(at + 8u);
+        const float3 carried = float3(dot(r0.xyz, c) + r0.w, dot(r1.xyz, c) + r1.w, dot(r2.xyz, c) + r2.w);
+        if (pulls) {
+            b.alongU += carried * gradient.x;
+            b.alongV += carried * gradient.y;
+            gradientSum += gradient;
+            gradientReach += abs(gradient);
+        }
+        if (q == 0u) {
+            continue;
+        }
+        const float weight = float(q) / 255.0;
+        b.moved += weight * carried;
+        b.chain += weight * float3x3(r0.xyz, r1.xyz, r2.xyz);
+        total += weight;
+    }
+    if (!(total > 1.0e-5)) {
+        b.moved = c;
+        b.chain = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        b.alongU = float3(0.0);
+        b.alongV = float3(0.0);
+        gradientSum = float2(0.0);
+    }
+    b.alongU -= b.moved * gradientSum.x;
+    b.alongV -= b.moved * gradientSum.y;
+    if (gradients) {
+        // athenea's "gradients' reach" (splat_skin.slang, as skin.slang): the
+        // weights may not change across the gaussian by more than their
+        // range, so along each rest axis `size * sum_k |gradient_k|` is held
+        // to kCompactWeightReach.
+        const float2 reach = gradientReach * scalesOf(i).xy;
+        b.alongU *= reach.x > kCompactWeightReach ? kCompactWeightReach / reach.x : 1.0;
+        b.alongV *= reach.y > kCompactWeightReach ? kCompactWeightReach / reach.y : 1.0;
+    }
+    return b;
+}
+
+/// skin.slang's frame of a posed splat: the rest axes carried by the
+/// blend's whole Jacobian, the covariance's in-plane eigenframe, the third
+/// size as stored.
+void poseFrame(inout CompactSplat g, SkinBlend sb) {
+    const float3x3 chain = sb.chain;
+    const float3x3 axes = axesOfQuaternion(g.quaternion);
+    const float3 restU = float3(axes[0][0], axes[1][0], axes[2][0]);
+    const float3 restV = float3(axes[0][1], axes[1][1], axes[2][1]);
+    const float3 restN = float3(axes[0][2], axes[1][2], axes[2][2]);
+    const float3 movedU = (mul(chain, restU) + sb.alongU) * g.scales.x;
+    const float3 movedV = (mul(chain, restV) + sb.alongV) * g.scales.y;
+    const float lengthU = length(movedU);
+    float3 e1 = lengthU > 1.0e-20 ? movedU / lengthU : restU;
+    float3 e2 = movedV - e1 * dot(e1, movedV);
+    const float across = length(e2);
+    e2 = across > 1.0e-20 * max(length(movedV), 1.0e-20) && across > 1.0e-30
+             ? e2 / across
+             : normalize(cross(restN, e1) + float3(1.0e-6, 0.0, 0.0));
+    const float k00 = lengthU;
+    const float k01 = dot(e1, movedV);
+    const float k11 = dot(e2, movedV);
+    const float c00 = k00 * k00 + k01 * k01;
+    const float c01 = k01 * k11;
+    const float c11 = k11 * k11;
+    const float mean = 0.5 * (c00 + c11);
+    const float spread = 0.5 * (c00 - c11);
+    const float radius = sqrt(spread * spread + c01 * c01);
+    const float major = mean + radius;
+    const float determinant = k00 * k11;
+    const float minor = major > 0.0 ? determinant * determinant / major : 0.0;
+    float angle = abs(c01) > 1.0e-6 * (c00 + c11) ? 0.5 * atan2(2.0 * c01, c00 - c11)
+                                                   : (c00 >= c11 ? 0.0 : 1.5707963);
+    float sizeU = sqrt(major);
+    float sizeV = sqrt(minor);
+    if (abs(angle) > 0.78539816) {
+        angle -= angle > 0.0 ? 1.5707963 : -1.5707963;
+        sizeU = sqrt(minor);
+        sizeV = sqrt(major);
+    }
+    const float cosine = cos(angle);
+    const float sine = sin(angle);
+    const float3 u = normalize(e1 * cosine + e2 * sine);
+    const float3 v = normalize(e2 * cosine - e1 * sine);
+    const float3 n = cross(u, v);
+    const float3x3 frame = float3x3(u.x, v.x, n.x, u.y, v.y, n.y, u.z, v.z, n.z);
+    g.quaternion = quaternionOfAxes(frame);
+    g.scales = float3(sizeU > 1.0e-20 ? sizeU : g.scales.x, sizeV > 1.0e-20 ? sizeV : g.scales.y, g.scales.z);
+}
+
+/// skin.slang's turned normal (the rest frame's `restU`, `restV` for the
+/// gradients' terms).
+float3 poseNormal(float3 restNormal, SkinBlend sb, float4 restQuaternion) {
+    const float3x3 axes = axesOfQuaternion(restQuaternion);
+    const float3 restU = float3(axes[0][0], axes[1][0], axes[2][0]);
+    const float3 restV = float3(axes[0][1], axes[1][1], axes[2][1]);
+    const float3 helper = abs(restNormal.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    const float3 a = normalize(cross(helper, restNormal));
+    const float3 b = cross(restNormal, a);
+    const float3 turnedA = mul(sb.chain, a) + (sb.alongU * dot(a, restU) + sb.alongV * dot(a, restV));
+    const float3 turnedB = mul(sb.chain, b) + (sb.alongU * dot(b, restU) + sb.alongV * dot(b, restV));
+    const float3 turned = cross(turnedA, turnedB);
+    return dot(turned, turned) > 1.0e-30 ? normalize(turned) : restNormal;
+}
+
+/// The centre drawn: the stored one, posed when skinned.
+float3 drawnCenterOf(uint i) {
+    const float3 p = positionOf(i);
+    return hasFlag(kCompactSkinned) ? skinOf(i, p).moved : p;
+}
+
 public CompactSplat readCompact(uint i) {
     CompactSplat g;
     g.center = positionOf(i);
@@ -502,11 +725,25 @@ public CompactSplat readCompact(uint i) {
     const uint c = fieldAt(compactParams.albedo, 3u, i);
     g.rgba = float4(float(c & 0xFFu) / 255.0, float((c >> 8u) & 0xFFu) / 255.0, float((c >> 16u) & 0xFFu) / 255.0,
                     opacityOf(fieldAt(compactParams.opacity, 1u, i)));
+    if (hasFlag(kCompactSkinned)) {
+        const SkinBlend b = skinOf(i, g.center);
+        g.center = b.moved;
+        poseFrame(g, b);
+    }
     return g;
 }
 
-/// The stored normal (athenea's packNormal at normalBits an axis).
+/// The stored normal (athenea's packNormal at normalBits an axis), turned
+/// by the pose when skinned.
 float3 normalOf(uint i) {
+    const float3 n = storedNormalOf(i);
+    if (!hasFlag(kCompactSkinned)) {
+        return n;
+    }
+    return poseNormal(n, skinOf(i, positionOf(i)), decodeQuatOctXy1010R12(fieldAt(compactParams.rotation, 4u, i)));
+}
+
+float3 storedNormalOf(uint i) {
     const uint bits = compactParams.normalBits;
     const uint q = fieldAt(compactParams.normal, (2u * bits + 7u) / 8u, i);
     const uint top = (1u << bits) - 1u;
@@ -623,7 +860,7 @@ void compactViewless(SplatSurface s, uint c, uint2 wd, uint2 wi, uint dome, bool
     coupling = float3(0.0);
     if (withIndirect) {
         float3 all = gathered;
-        float3 mean = envSh[dome * kEnvCoefficients].rgb * 0.28209479177387814;
+        float3 mean = domeSh(dome, 0u) * 0.28209479177387814;
         if (disc.w > 0.0) {
             all += irradiance * along;
             mean += irradiance * (1.0 / (4.0 * 3.14159265358979));
@@ -780,7 +1017,7 @@ float transmittedWeightOf(SplatSurface s) {
 float3 transmittedBehindOf(SplatSurface s, float3 wo, uint dome) {
     const float3 seen = s.ior > 1.0 ? compactEnvRadiance(envTexels, dome, bentThrough(s, wo), s.roughness,
                                                   compactParams.envBaseSide)
-                                    : envIrradiance(envSh, dome, -s.normal) * (1.0 / 3.14159265358979);
+                                    : domeIrradiance(dome, -s.normal) * (1.0 / 3.14159265358979);
     return seen * s.exitThrough;
 }
 
@@ -800,6 +1037,8 @@ struct CompactSharp {
     float3 coatSeen;
     float3 polishWeight;
     float3 polishSeen;
+    float3 throughWeight; ///< out (kCompactThroughOut): the sky behind's factor, left out of the colour
+    float3 throughWay;    ///< out (kCompactThroughOut): its way out, in the world
 };
 
 float3 relitCompact(SplatSurface s, float3 wo, uint dome, bool withIndirect, float3 front, float3 coupling,
@@ -817,7 +1056,18 @@ float3 relitCompact(SplatSurface s, float3 wo, uint dome, bool withIndirect, flo
     // What a solid glass lets through (the body's transmitted share): read
     // only where it is (transmittedWeightOf > 0), as it weighs nothing else.
     const bool transmits = transmittedWeightOf(s) > 0.0;
-    float3 behind = transmits ? transmittedBehindOf(s, wo, dome) : float3(0.0);
+    // kCompactThroughOut: the sky behind out (its factor and way in sharp).
+    const bool throughOut = hasFlag(kCompactThroughOut) && transmits;
+    float3 behindWeight = float3(0.0);
+    float3 behind = float3(0.0);
+    if (transmits) {
+        if (throughOut && s.ior > 1.0) {
+            behindWeight = s.exitThrough;
+            sharp.throughWay = bentThrough(s, wo);
+        } else {
+            behind = transmittedBehindOf(s, wo, dome);
+        }
+    }
     if (hasField && transmits && s.ior > 1.0) {
         const float3 white = fieldThrough;
         // athenea 798184d: the way through reads open against what the two
@@ -827,21 +1077,37 @@ float3 relitCompact(SplatSurface s, float3 wo, uint dome, bool withIndirect, flo
         const float3 tintIn = lerp(float3(1.0), saturate(s.albedo), s.transmission);
         const float expected = max(dot((1.0 - fresnelIn) * (1.0 - fresnelIn) * tintIn * tintIn, lumW), 1.0e-3);
         const float open = smoothstep(0.5, 0.85, saturate(dot(white, lumW) / expected));
-        const float3 sharp =
-            lensCurvature > 0.0
-                ? compactEnvRadiance(envTexels, dome, lensExit(s, wo, lensCurvature),
-                              transmittedRoughness(s.roughness, s.ior), side) *
-                      lensExitThrough(s, wo, lensCurvature)
-                : transmittedBehindOf(s, wo, dome);
-        behind = open * sharp + (1.0 - open) * coupling * white * s.exitThrough;
+        float3 sharpBehind;
+        if (throughOut) {
+            sharpBehind = float3(0.0);
+            if (lensCurvature > 0.0) {
+                sharp.throughWay = lensExit(s, wo, lensCurvature);
+                behindWeight = open * lensExitThrough(s, wo, lensCurvature);
+            } else {
+                behindWeight = open * s.exitThrough;
+            }
+        } else {
+            sharpBehind = lensCurvature > 0.0
+                              ? compactEnvRadiance(envTexels, dome, lensExit(s, wo, lensCurvature),
+                                                   transmittedRoughness(s.roughness, s.ior), side) *
+                                    lensExitThrough(s, wo, lensCurvature)
+                              : transmittedBehindOf(s, wo, dome);
+        }
+        behind = open * sharpBehind + (1.0 - open) * coupling * white * s.exitThrough;
     } else if (hasField && transmits) {
         const float3 through = -wo;
         const float alpha = max(s.roughness * s.roughness, 1.0e-3);
         const float openBehind = splatConeOpen(s, compactData, through, min(1.4 * atan(alpha), 1.2), -s.normal);
         const float open = openBehind >= 0.0 ? openBehind : 0.0;
-        behind = (open * compactEnvRadiance(envTexels, dome, through, s.roughness, side) +
-                  (1.0 - open) * coupling * fieldThrough) *
-                 s.exitThrough;
+        if (throughOut) {
+            sharp.throughWay = through;
+            behindWeight = open * s.exitThrough;
+            behind = (1.0 - open) * coupling * fieldThrough * s.exitThrough;
+        } else {
+            behind = (open * compactEnvRadiance(envTexels, dome, through, s.roughness, side) +
+                      (1.0 - open) * coupling * fieldThrough) *
+                     s.exitThrough;
+        }
     }
     const float3 passes = transmits ? transmittedShareOf(s, nDotV) : float3(0.0);
     const float3 seen = compactEnvRadiance(envTexels, dome, mirror, s.roughness, side);
@@ -858,6 +1124,10 @@ float3 relitCompact(SplatSurface s, float3 wo, uint dome, bool withIndirect, flo
             }
         }
         farBack = farFaceReflected(s, nDotV, farSeen);
+    }
+    if (throughOut) {
+        sharp.throughWeight = layers.under * s.albedo * (1.0 - s.metallic) * transmittedWeightOf(s) * passes *
+                              behindWeight;
     }
     const float3 body2 = layers.under * s.albedo * (1.0 - s.metallic) *
                          ((1.0 - s.transmission) * front + transmittedWeightOf(s) * (passes * behind + farBack));
@@ -959,6 +1229,75 @@ struct CompactSurface {
 /// material table's pbr word), -1 where the asset does not carry it.
 float compactMaterialRoughness(uint i) { return pbrMaterialRoughness(materialOf(i).x); }
 
+/// Word b of gaussian i's weights planes as stored (weightBits 4: a word a block).
+uint weightWordOf(uint i, uint b) {
+    if (compactParams.nodeWords != 0u) {
+        return compactData[recordOf(i) + (compactParams.weights + b * compactParams.weightsStride) / 4u];
+    }
+    uint e;
+    const uint plane = planeOf(compactParams.weights + b * compactParams.weightsStride, i, e);
+    return compactData[plane + e];
+}
+
+/// kCompactZonal: the lobes' ten values (rust athc_compact decode_zonal).
+void zonalOf(uint i, out float v[10]) {
+    const uint3 w = uint3(weightWordOf(i, 0u), weightWordOf(i, 1u), weightWordOf(i, 2u));
+    const float4 sc = compactParams.zonalScale;
+    [unroll] for (uint l = 0; l < 2u; ++l) {
+        const uint o = 5u * l;
+        // Bits 0-39: the axes; 40-59: z0; 60-77: z1; 78-95: z2.
+        const uint a0 = (w.x >> (20u * l)) & 1023u;
+        const uint a1 = l == 0u ? (w.x >> 10u) & 1023u : (w.x >> 30u) | ((w.y & 0xFFu) << 2u);
+        const uint z0 = (w.y >> (8u + 10u * l)) & 1023u;
+        // z1 lobe l at 60 + 9 l (word 1 bit 28 + 9 l), z2 at 78 + 9 l (word 2 bit 14 + 9 l).
+        uint z1;
+        if (l == 0u) {
+            z1 = (w.y >> 28u) | ((w.z & 0x1Fu) << 4u);
+        } else {
+            z1 = (w.z >> 5u) & 511u;
+        }
+        const uint z2 = (w.z >> (14u + 9u * l)) & 511u;
+        v[o] = float(a0) / 1023.0;
+        v[o + 1u] = float(a1) / 1023.0;
+        v[o + 2u] = float(z0) / 1023.0 * sc.x;
+        v[o + 3u] = float(int(z1 << 23u) >> 23) / 255.0 * sc.y;
+        v[o + 4u] = float(int(z2 << 23u) >> 23) / 255.0 * sc.z;
+    }
+}
+
+/// splatTransferFrame for a zonal compact gaussian: its frame `r` in the
+/// stage, its lobes as the nine harmonics, its shadow bits (the dictionary
+/// entry's first two words, in the same frame).
+void zonalFrame(inout SplatSurface s, float3x3 r, uint i) {
+    const float4 w0 = compactParams.row0;
+    const float4 w1 = compactParams.row1;
+    const float4 w2 = compactParams.row2;
+    const float3 u = relightDirectionToWorld(w0, w1, w2, float3(r[0][0], r[1][0], r[2][0]));
+    const float3 v = relightDirectionToWorld(w0, w1, w2, float3(r[0][1], r[1][1], r[2][1]));
+    const float3 n = relightDirectionToWorld(w0, w1, w2, float3(r[0][2], r[1][2], r[2][2]));
+    s.transferFrame = float3x3(u.x, v.x, n.x, u.y, v.y, n.y, u.z, v.z, n.z);
+    s.transferCount = kTransferZonalCount;
+    s.transferBase = 0u;
+    [unroll] for (uint k = 0; k < 9u; ++k) {
+        s.transferSh[k] = 0.0;
+    }
+    float z[10];
+    zonalOf(i, z);
+    [unroll] for (uint lobe = 0; lobe < 2u; ++lobe) {
+        const uint o = 5u * lobe;
+        const float3 axis = normalize(mul(s.transferFrame, octDecode(float2(z[o], z[o + 1u]))));
+        const float3 band = float3(z[o + 2u], z[o + 3u], z[o + 4u]);
+        [unroll] for (uint k = 0; k < 9u; ++k) {
+            s.transferSh[k] += band[zonalBandOf(k)] * zonalBandScale(k) * envBasisValue(k, axis);
+        }
+    }
+    const uint at = cellBaseOf(i);
+    s.hasShadowBits = true;
+    s.shadowBits = uint2(compactData[at], compactData[at + 1u]);
+    s.cellWords = 0u;
+    s.cellBase = 0u;
+}
+
 CompactSurface surfaceOf(uint i, CompactSplat g) {
     CompactSurface o;
     const float3x3 r = splatRotation(g.quaternion);
@@ -999,13 +1338,17 @@ CompactSurface surfaceOf(uint i, CompactSplat g) {
     if (surface.ior > 1.0 && surface.transmission > 0.0) {
         surface.ior = max(surface.lobes.specularIor, 1.0);
     }
-    surface.transferCount = 112u;
-    surface.transferBase = 0u;
-    splatTransferFrame(surface, compactData, r, w0, w1, w2);
-    surface.hasShadowBits = false;
-    surface.shadowBits = uint2(0u);
-    surface.cellWords = 8u;
-    surface.cellBase = cellBaseOf(i);
+    if (hasFlag(kCompactZonal)) {
+        zonalFrame(surface, r, i);
+    } else {
+        surface.transferCount = 112u;
+        surface.transferBase = 0u;
+        splatTransferFrame(surface, compactData, r, w0, w1, w2);
+        surface.hasShadowBits = false;
+        surface.shadowBits = uint2(0u);
+        surface.cellWords = 8u;
+        surface.cellBase = cellBaseOf(i);
+    }
     // The curvature: the lens of a solid glass, and the footprint prefilter.
     o.lensCurvature = 0.0;
     o.curved = false;
@@ -1136,7 +1479,8 @@ void reflectedTerms(CompactSurface c, uint2 wr, out float3 polish, out float3 co
 /// relitColour<2, 2> (the joint CPCA under one dome, no slope).
 public float4 shadeColour(uint i, CompactSplat g) {
     uint4 a, b;
-    return shadeColour(i, g, a, b);
+    float3 tw, tway;
+    return shadeColour(i, g, a, b, tw, tway);
 }
 
 /// kCompactSharp: how the normal turns a pixel right and down (relight.slang
@@ -1190,10 +1534,12 @@ bool compactTurnPerPixel(CompactSplat g, float3x3 r, float3 shapeUV, float3 clou
 /// coat's weight and roughness; the polish's weight and roughness. The
 /// centre's readings of both lobes are out of the colour (the draw reads
 /// them per pixel). Zero records: nothing per pixel.
-public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sharpB, bool perPixel = true,
-                          float footprintPx = 1.0e9) {
+public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sharpB, out float3 throughWeight,
+                          out float3 throughWay, bool perPixel = true, float footprintPx = 1.0e9) {
     sharpA = uint4(0u);
     sharpB = uint4(0u);
+    throughWeight = float3(0.0);
+    throughWay = float3(0.0);
     if (hasFlag(kCompactPlain)) {
         return float4(cloudLight(g.rgba.rgb, hasFlag(kCompactLinear)), -1.0);
     }
@@ -1204,6 +1550,8 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
     sharp.coatSeen = float3(0.0);
     sharp.polishWeight = float3(0.0);
     sharp.polishSeen = float3(0.0);
+    sharp.throughWeight = float3(0.0);
+    sharp.throughWay = float3(0.0);
     float3 normalX = float3(0.0);
     float3 normalY = float3(0.0);
     float pixelTurn2 = 0.0;
@@ -1235,6 +1583,24 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
     }
     SplatSurface surface = cs.surface;
     const uint c = cs.cluster;
+    float3 light;
+    if (hasFlag(kCompactZonal)) {
+        // transferViewless for the lobes (no cells, no field): the body
+        // from the nine harmonics, the sun by the 64 bits.
+        float3 front = float3(0.0);
+        [unroll] for (uint k = 0; k < 9u; ++k) {
+            front += domeSh(0u, k) * surface.transferSh[k];
+        }
+        const float4 disc = sunDisc();
+        float sunShare = 1.0;
+        if (disc.w > 0.0) {
+            sunShare = splatSunOpen(surface, compactData, disc.xyz);
+            front += sunIrradiance() * (max(dot(surface.normal, disc.xyz), 0.0) * sunShare * kOverPiSun);
+        }
+        sharp.want = false;
+        light = relitCompact(surface, eyeFrom(surface), 0u, false, front, float3(0.0), sunShare, float3(0.0),
+                             float3(0.0), float3(0.0), surface.transferSh[0], cs.lensCurvature, sharp);
+    } else {
     // The kept terms, from the clusters' projections.
     const uint2 wd = weightsOf(i, 0u);
     const uint2 wi = weightsOf(i, 1u);
@@ -1248,20 +1614,26 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
     float3 through = float3(0.0);
     if (indirect) {
         // A footprint under reflectMinPx reads its reflected field
-        // band-limited (reflectSubTerms of its 16 coefficients).
-        const uint terms = footprintPx < compactParams.reflectMinPx ? compactParams.reflectSubTerms : 16u;
+        // band-limited (reflectSubTerms of its 16 coefficients); never one
+        // that transmits: its field through sets the lens's open (a near
+        // step), and degree 1 flips it shell by shell in a baked solid
+        // (onion rings in the pawn's head, openFXplayer).
+        const bool small = footprintPx < compactParams.reflectMinPx && !(transmittedWeightOf(surface) > 0.0);
+        const uint terms = small ? compactParams.reflectSubTerms : 16u;
         reflectedTerms(cs, weightsOf(i, 2u), polish, coat, through, terms);
     }
     const float openness = opennessValue(c, wd);
-    float3 light = relitCompact(surface, eyeFrom(surface), 0u, indirect, front, coupling, sunShare, polish, coat,
+    light = relitCompact(surface, eyeFrom(surface), 0u, indirect, front, coupling, sunShare, polish, coat,
                                 through, openness, cs.lensCurvature, sharp);
+    }
     if (sharp.coatWeight > 0.0 || any(sharp.polishWeight > float3(0.0))) {
         // The centre's readings out; the draw reads the sky per pixel.
         light = max(light - sharp.coatWeight * sharp.coatSeen - sharp.polishWeight * sharp.polishSeen, float3(0.0));
         const float3 wo = eyeFrom(surface);
-        const float2 at = octEncode(reflect(-wo, surface.normal));
-        float2 stepX = octEncode(reflect(-wo, normalX)) - at;
-        float2 stepY = octEncode(reflect(-wo, normalY)) - at;
+        // The draw reads the atlas along these (kCompactDomeTurn: the dome's frame).
+        const float2 at = octEncode(toDome(reflect(-wo, surface.normal)));
+        float2 stepX = octEncode(toDome(reflect(-wo, normalX))) - at;
+        float2 stepY = octEncode(toDome(reflect(-wo, normalY))) - at;
         stepX = all(abs(stepX) < 0.25) ? stepX : float2(0.0);
         stepY = all(abs(stepY) < 0.25) ? stepY : float2(0.0);
         const float turn = 2.0 * cs.spread;
@@ -1294,6 +1666,9 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
             polishW = float3(0.0);
         }
         if (coatW > 0.0 || any(polishW > float3(0.0))) {
+            // The draw's atlas is the dome's own (kCompactDomeTurn: its intensity here).
+            coatW *= domeIntensity();
+            polishW *= domeIntensity();
             sharpA = uint4(packHalves(at.x, at.y), packHalves(stepX.x, stepX.y), packHalves(stepY.x, stepY.y),
                            packHalves(coatW, coatR));
             sharpB = uint4(packHalves(polishW.x, polishW.y), packHalves(polishW.z, polishR), 0u, 0u);
@@ -1308,14 +1683,59 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
         } else {
             alpha = max(alphaOwn, kCompactSheetAlpha);
             light *= alphaOwn / alpha;
+            sharp.throughWeight *= alphaOwn / alpha;
         }
     } else if (!surface.thinWalled && surface.transmission > 0.5 && compactParams.glassCover > 1.0) {
         alpha = coveredGlass(g.rgba.a, compactParams.glassCover);
     }
+    throughWeight = sharp.throughWeight;
+    throughWay = sharp.throughWay;
     return float4(light, alpha);
 }
 
 // ------------------------------------------------------------- the passes
+
+/// kCompactDomeTurn: the dome's 16 harmonics turned into the stage and
+/// scaled: c_k = 4 pi sum_i w_i Y_k(d_i) f(D d_i), over Lebedev's 26 points
+/// (exact to degree 7; Y_k Y_j is at most 6), f the dome's own expansion.
+void turnedDomeSh(uint dome, out float3 sh16[16]) {
+    [unroll] for (uint k = 0; k < 16u; ++k) {
+        sh16[k] = float3(0.0);
+    }
+    const float s2 = 0.70710678118654752;
+    const float s3 = 0.57735026918962576;
+    for (uint i = 0u; i < 26u; ++i) {
+        float3 d;
+        float w;
+        if (i < 6u) {
+            d = float3(0.0);
+            d[i >> 1u] = (i & 1u) != 0u ? -1.0 : 1.0;
+            w = 1.0 / 21.0;
+        } else if (i < 18u) {
+            const uint j = i - 6u;
+            const uint pair = j >> 2u;
+            const uint a = pair == 2u ? 1u : 0u;
+            const uint b = pair == 0u ? 1u : 2u;
+            d = float3(0.0);
+            d[a] = (j & 1u) != 0u ? -s2 : s2;
+            d[b] = (j & 2u) != 0u ? -s2 : s2;
+            w = 4.0 / 105.0;
+        } else {
+            const uint j = i - 18u;
+            d = float3((j & 1u) != 0u ? -s3 : s3, (j & 2u) != 0u ? -s3 : s3, (j & 4u) != 0u ? -s3 : s3);
+            w = 9.0 / 280.0;
+        }
+        const float3 inDome = toDome(d);
+        float3 f = float3(0.0);
+        [unroll] for (uint k = 0; k < 16u; ++k) {
+            f += envSh[dome * kEnvCoefficients + k].rgb * envBasisValue(k, inDome);
+        }
+        f *= 4.0 * 3.14159265358979 * w * domeIntensity();
+        [unroll] for (uint k = 0; k < 16u; ++k) {
+            sh16[k] += f * envBasisValue(k, d);
+        }
+    }
+}
 
 /// A cluster's projections on the dome (cpca_joint.slang atheneaJointProject
 /// over the f16 basis).
@@ -1323,24 +1743,46 @@ public float4 shadeColour(uint i, CompactSplat g, out uint4 sharpA, out uint4 sh
 [numthreads(64, 1, 1)]
 void atheneaCompactProject(uint3 tid: SV_DispatchThreadID) {
     const uint c = tid.x;
+    // kCompactDomeTurn: the sun and the harmonics in the stage, scaled.
+    const bool turned = hasFlag(kCompactDomeTurn);
+    float4 sunDiscStage = envSun[0];
+    float4 sunIrradianceStage = envSun[1];
+    float3 sh16[16];
+    if (turned) {
+        sunDiscStage.xyz = fromDome(sunDiscStage.xyz);
+        sunIrradianceStage.rgb *= domeIntensity();
+        turnedDomeSh(0u, sh16);
+    } else {
+        [unroll] for (uint k = 0; k < 16u; ++k) {
+            sh16[k] = envSh[k].rgb;
+        }
+    }
     if (c == 0u) {
         const uint at = compactParams.tableBase + compactParams.clusters * kCompactProjWords;
         [unroll] for (uint k = 0; k < 4u; ++k) {
-            compactFrameOut[at + k] = asuint(envSun[0][k]);
-            compactFrameOut[at + 4u + k] = asuint(envSun[1][k]);
+            compactFrameOut[at + k] = asuint(sunDiscStage[k]);
+            compactFrameOut[at + 4u + k] = asuint(sunIrradianceStage[k]);
+        }
+        if (turned) {
+            [unroll] for (uint k = 0; k < 16u; ++k) {
+                const uint w = at + kCompactSunWords + 4u * k;
+                compactFrameOut[w] = asuint(sh16[k].x);
+                compactFrameOut[w + 1u] = asuint(sh16[k].y);
+                compactFrameOut[w + 2u] = asuint(sh16[k].z);
+                compactFrameOut[w + 3u] = 0u;
+            }
         }
     }
     if (c >= compactParams.clusters) {
         return;
     }
-    const uint sh = 0u;
-    const float4 disc = envSun[0];
+    const float4 disc = sunDiscStage;
     const float3 sun = disc.w > 0.0 ? disc.xyz : float3(0.0, 0.0, 1.0);
     const uint out = compactParams.tableBase + c * kCompactProjWords;
     for (uint j = 0; j < 9u; ++j) {
         float3 body = float3(0.0);
         [unroll] for (uint k = 0; k < 16u; ++k) {
-            body += envSh[sh + k].rgb * basisAt(c, j * 16u + k);
+            body += sh16[k] * basisAt(c, j * 16u + k);
         }
         float3 gathered = float3(0.0);
         float3 along = float3(0.0);
@@ -1349,7 +1791,7 @@ void atheneaCompactProject(uint3 tid: SV_DispatchThreadID) {
         for (uint k = 0; k < 16u; ++k) {
             const float3 rgb = float3(basisAt(c, in0 + 3u * k), basisAt(c, in0 + 3u * k + 1u),
                                       basisAt(c, in0 + 3u * k + 2u));
-            gathered += envSh[sh + k].rgb * rgb;
+            gathered += sh16[k] * rgb;
             along += envBasisValue(k, sun) * rgb;
             if (k == 0u) {
                 white = rgb;
@@ -1401,7 +1843,7 @@ uint cullKeyOf(uint i) {
     if (fieldAt(compactParams.opacity, 1u, i) == 0u) {
         return kCompactNone;
     }
-    const float3 p = positionOf(i);
+    const float3 p = drawnCenterOf(i);
     const float3 v = toView(p);
     if (!inFrustum(v)) {
         return kCompactNone;
@@ -1573,11 +2015,15 @@ bool projectCompact(CompactSplat g, float3 v, uint index, bool sheet, inout floa
     if (alpha < minAlpha) {
         return false;
     }
+    // The eigenvectors without cancellation (Spark #486, as splat_shape.slang).
     const float avg = 0.5 * (a + d);
-    const float delta = sqrt(max(0.0, avg * avg - det));
+    const float half = 0.5 * (a - d);
+    const float delta = sqrt(half * half + b * b);
     const float e1 = avg + delta;
-    const float e2 = avg - delta;
-    const float2 v1 = abs(b) > 0.001 ? normalize(float2(b, e1 - a)) : (a >= d ? float2(1.0, 0.0) : float2(0.0, 1.0));
+    const float e2 = e1 > 0.0 ? max(0.0, det / e1) : 0.0;
+    const float2 v1u = half >= 0.0 ? float2(delta + half, b) : float2(b, delta - half);
+    const float v1len2 = dot(v1u, v1u);
+    const float2 v1 = v1len2 > 0.0 ? v1u * rsqrt(v1len2) : float2(1.0, 0.0);
     sigma = sqrt(max(float2(e1, e2), float2(0.0)));
     angle = atan2(v1.y, v1.x);
     if (angle < 0.0) {
@@ -1590,18 +2036,8 @@ bool projectCompact(CompactSplat g, float3 v, uint index, bool sheet, inout floa
 /// opacity widens it, a faint one's edge comes in where splatAlpha falls
 /// under minAlpha.
 float adjustedStdDevOf(float alpha, bool lod, float2 sigma, float preBlurAlpha) {
-    float adjusted = compactParams.maxStdDev;
-    if (lod) {
-        adjusted = compactParams.maxStdDev + 0.7 * (preBlurAlpha - 1.0);
-    }
-    const float f = compactParams.falloff;
-    const float floorAlpha = (1.0 - f) * alpha;
-    if (alpha <= 1.0 && f > 0.0 && floorAlpha < compactParams.minAlpha &&
-        adjusted * sigma.x <= compactParams.maxPixelRadius) {
-        const float cut = sqrt(max(0.0, 2.0 * log(f * alpha / (compactParams.minAlpha - floorAlpha))));
-        adjusted = min(adjusted, cut);
-    }
-    return adjusted;
+    return compactDrawAdjusted(alpha, lod, sigma, preBlurAlpha, compactParams.maxStdDev, compactParams.falloff,
+                               compactParams.minAlpha, compactParams.maxPixelRadius);
 }
 
 uint packCentre(float2 c) {
@@ -1625,6 +2061,9 @@ void atheneaCompactShade(uint3 lid: SV_GroupThreadID, uint3 gid: SV_GroupID) {
         const uint entry = rec0[slot];
         if (entry == kCompactNone) {
             // A culled entry of kCompactStableOrder: drawn as nothing.
+            if (hasFlag(kCompactThroughOut)) {
+                writeThrough(slot, float3(0.0), float3(0.0, 0.0, 1.0));
+            }
             rec0[slot] = 0u;
             rec1[slot] = 0u;
             rec2[slot] = 0u;
@@ -1648,6 +2087,9 @@ void atheneaCompactShade(uint3 lid: SV_GroupThreadID, uint3 gid: SV_GroupID) {
             if (hasFlag(kCompactSharp)) {
                 writeSharp(slot, uint4(0u), uint4(0u));
             }
+            if (hasFlag(kCompactThroughOut)) {
+                writeThrough(slot, float3(0.0), float3(0.0, 0.0, 1.0));
+            }
             rec0[slot] = 0u;
             rec1[slot] = 0u;
             rec2[slot] = 0u;
@@ -1655,10 +2097,14 @@ void atheneaCompactShade(uint3 lid: SV_GroupThreadID, uint3 gid: SV_GroupID) {
             continue;
         }
         uint4 sharpA, sharpB;
+        float3 throughWeight, throughWay;
         // A footprint under sharpMinPx: its centre's reading is the pixel's.
-        const float4 lit = shadeColour(i, g, sharpA, sharpB, max(sigma.x, sigma.y) >= compactParams.sharpMinPx,
-                                       max(sigma.x, sigma.y)) *
+        const float4 lit = shadeColour(i, g, sharpA, sharpB, throughWeight, throughWay,
+                                       max(sigma.x, sigma.y) >= compactParams.sharpMinPx, max(sigma.x, sigma.y)) *
                            float4(float3(sheetScale), 1.0);
+        if (hasFlag(kCompactThroughOut)) {
+            writeThrough(slot, throughWeight * sheetScale, throughWay);
+        }
         if (hasFlag(kCompactSharp)) {
             // The weights scaled with the colour (a sheet's floor).
             const float2 cw = unpackHalves(sharpA.w);
@@ -1836,6 +2282,13 @@ void atheneaCompactColours(uint3 tid: SV_DispatchThreadID) {
 }
 
 // ------------------------------------------------------------- the draw
+//
+// The per-splat and per-pixel work is compact_draw.slang's (no globals):
+// compactDrawDecode, compactDrawAlpha and compactDrawAddSharp, which a
+// compute rasterizer calls too. COMPACT_COMPUTE_ONLY (a compute-only host,
+// thread DH) leaves out this section and the motion one: the raster
+// entries, their atlas and the motion cbuffer.
+#ifndef COMPACT_COMPUTE_ONLY
 
 struct CompactVertexOut {
     float4 position : SV_Position;
@@ -1854,6 +2307,12 @@ static const float2 kCorners[4] = { float2(-1.0, -1.0), float2(1.0, -1.0), float
 
 [shader("vertex")]
 CompactVertexOut atheneaCompactVertex(uint vertexId: SV_VertexID, uint instanceId: SV_InstanceID) {
+    return compactVertexOf(vertexId, instanceId);
+}
+
+/// The draw's vertex stage, for the entries (slangc hangs calling an entry
+/// from another): the plain one and the motion one (TAA).
+CompactVertexOut compactVertexOf(uint vertexId, uint instanceId) {
     CompactVertexOut o;
     o.position = float4(0.0, 0.0, 2.0, 1.0);
     o.rgba = float4(0.0);
@@ -1880,49 +2339,40 @@ CompactVertexOut atheneaCompactVertex(uint vertexId: SV_VertexID, uint instanceI
         w1 &= 0xFFFF7FFFu;
         w2 &= 0xFFFF7FFFu;
     }
-    const uint w0 = draw0[instanceId];
-    const float2 centre = float2(float(w0 & 0xFFFFu), float(w0 >> 16u)) / kCompactCentreScale - kCompactCentreOffset;
-    const float2 sigma = float2(f16tof32(w1 & 0xFFFFu), f16tof32(w2 & 0xFFFFu));
-    const float angle = float(w1 >> 16u) / 65535.0 * 3.14159265358979;
-    const float marked = f16tof32(w2 >> 16u);
-    const bool lod = marked < 0.0;
-    const float alpha = abs(marked);
-    // LoD opacity's own width: the opacity before the blur took its share.
-    float pre = alpha;
-    if (lod) {
-        const float blur = compactParams.blurAmount;
-        const float e1 = sigma.x * sigma.x;
-        const float e2 = sigma.y * sigma.y;
-        const float detOrig = max((e1 - blur) * (e2 - blur), 0.0);
-        pre = alpha / max(sqrt(detOrig / max(e1 * e2, 1.0e-30)), 1.0e-30);
-    }
-    const float adjusted = adjustedStdDevOf(alpha, lod, sigma, pre);
-    const float2 v1 = float2(cos(angle), sin(angle));
+    const CompactDrawSplat s = compactDrawDecode(draw0[instanceId], w1, w2, draw3[instanceId], compactParams.maxStdDev,
+                                                 compactParams.falloff, compactParams.minAlpha,
+                                                 compactParams.maxPixelRadius, compactParams.blurAmount);
+    const float adjusted = s.adjusted;
+    const float2 v1 = s.axis1;
     const float2 v2 = float2(v1.y, -v1.x);
-    const float s1 = min(compactParams.maxPixelRadius, adjusted * sigma.x);
-    const float s2 = min(compactParams.maxPixelRadius, adjusted * sigma.y);
+    const float s1 = s.extent.x;
+    const float s2 = s.extent.y;
     const float2 corner = kCorners[vertexId & 3u];
-    const float2 px = centre + corner.x * v1 * s1 + corner.y * v2 * s2;
+    const float2 px = s.centre + corner.x * v1 * s1 + corner.y * v2 * s2;
     const float2 ndc = float2(px.x / compactParams.viewport.x * 2.0 - 1.0, 1.0 - px.y / compactParams.viewport.y * 2.0);
     o.position = float4(ndc, 0.5, 1.0);
-    o.rgba = float4(unpackRgb9e5(draw3[instanceId]), alpha);
+    o.rgba = float4(s.rgb, s.alpha);
     o.uv = corner * adjusted;
     o.adjusted = adjusted;
     o.offset = corner.x * v1 * s1 + corner.y * v2 * s2;
     return o;
 }
 
-float splatAlphaOf(float a, float z2) {
-    if (a <= 1.0) {
-        return lerp(a, a * exp(-0.5 * z2), compactParams.falloff);
+/// The browser's radiance for the sharp lobes: the filtered atlas.
+struct CompactAtlasRadiance : ICompactDrawRadiance {
+    uint side;
+    float3 radiance(float3 dir, float roughness) {
+        return atlasRadiance(dir, roughness, side);
     }
-    const float e = exp((a * a - 1.0) / 2.718281828459045);
-    const float alpha = 1.0 - pow(1.0 - exp(-0.5 * z2), e);
-    return lerp(1.0, alpha, compactParams.falloff);
-}
+};
 
 [shader("fragment")]
 float4 atheneaCompactFragment(CompactVertexOut v) : SV_Target {
+    return compactFragmentOf(v);
+}
+
+/// The draw's fragment stage (premultiplied), for the entries.
+float4 compactFragmentOf(CompactVertexOut v) {
     float z2 = dot(v.uv, v.uv);
     float2 shift = float2(0.0);
     float tile = 0.0;
@@ -1944,7 +2394,7 @@ float4 atheneaCompactFragment(CompactVertexOut v) : SV_Target {
     if (z2 > v.adjusted * v.adjusted) {
         discard;
     }
-    const float a = splatAlphaOf(v.rgba.a, z2);
+    const float a = compactDrawAlpha(v.rgba.a, z2, compactParams.falloff);
     if (a < compactParams.minAlpha) {
         discard;
     }
@@ -1952,27 +2402,10 @@ float4 atheneaCompactFragment(CompactVertexOut v) : SV_Target {
     if (hasFlag(kCompactSharp)) {
         const uint at = sharpAt(v.slot);
         const uint4 r0 = uint4(sharpIn[at], sharpIn[at + 1u], sharpIn[at + 2u], sharpIn[at + 3u]);
-        const uint4 r = uint4(r0.x, r0.y, r0.w, sharpIn[at + 4u]);
-        if (r.z != 0u || r.w != 0u) {
-            // (The block's centre too, pixelated: kCompactLoadFx.)
-            const float2 d = v.offset + shift;
-            const float2 a0 = float2(float(r.x & 0xFFFFu), float(r.x >> 16u)) / 65535.0;
-            const float2 sx = unpackHalves(r0.y);
-            const float2 sy = unpackHalves(r0.z);
-            const float2 at = a0 + sx * d.x + sy * d.y;
-            const float3 mirror = octDecode(saturate(at));
-            const uint side = compactParams.envBaseSide;
-            const float cr = float((r.z >> 10u) & 0x7FFu) / 2047.0;
-            const float2 coat = float2(float(r.z & 0x3FFu) / 1023.0, cr * cr);
-            if (coat.x > 0.0) {
-                rgb += coat.x * atlasRadiance(mirror, coat.y, side);
-            }
-            const float3 polish = unpackRgb9e5(r.w);
-            if (any(polish > float3(0.0))) {
-                const float pr = float(r.z >> 21u) / 2047.0;
-                rgb += polish * atlasRadiance(mirror, pr * pr, side);
-            }
-        }
+        // (The block's centre too, pixelated: kCompactLoadFx.)
+        CompactAtlasRadiance atlas;
+        atlas.side = compactParams.envBaseSide;
+        compactDrawAddSharp(rgb, r0, sharpIn[at + 4u], v.offset + shift, atlas);
     }
     if (hasFlag(kCompactLoadFx) && v.load > 0.0) {
         // The tint (loadFx.z): a pixelated part, still loading, in a cool
@@ -1988,3 +2421,114 @@ float4 atheneaCompactFragment(CompactVertexOut v) : SV_Target {
     }
     return float4(rgb * a, a);
 }
+
+// ------------------------------------------------------------- motion (TAA)
+//
+// Motion vectors for temporal anti-aliasing (src/webgpu/MotionVectors.ts):
+// atheneaCompactMotion, after the sort, writes each drawn slot's motion --
+// where its centre was in the previous frame, from where it is now, px, y
+// up, both without the jitter -- into compactMotionOut; the motion draw
+// (atheneaCompactVertexMotion / atheneaCompactFragmentMotion) moves the
+// quads by this frame's jitter (the shade's records are unjittered, so a
+// still view still skips the shade) and blends each splat's motion into a
+// second target as its light ("over": motion x alpha, alpha).
+//
+// The previous centre: compactPreviousCenter. HOOK for the skinned compact
+// path (thread DD): pose the stored centre with the PREVIOUS frame's joints
+// there (and use the drawn, posed centre for `now` in atheneaCompactMotion),
+// so a wing's splats carry their own motion; compactMotion.prev0..3 is the
+// previous camera's clip from the cloud's own space (its object-to-world at
+// that frame too), so a pose needs no other input than its joints.
+
+public struct CompactMotionParams {
+    float4 prev0;    // the cloud's space to the previous frame's clip (unjittered), columns
+    float4 prev1;
+    float4 prev2;
+    float4 prev3;
+    float2 jitterPx; // this frame's jitter, px, y down (the draw's offset)
+    float2 halfSize; // half the viewport, px
+    uint valid;      // compactMotionIn holds this frame's motion (0: none moved)
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+ConstantBuffer<CompactMotionParams> compactMotion;
+RWStructuredBuffer<uint>            compactMotionOut; ///< a slot's motion, two halves
+StructuredBuffer<uint>              compactMotionIn;  ///< the same buffer, read by the draw
+
+/// Where gaussian i's centre was in the previous frame, in the cloud's space
+/// (`now`: where it is). A still cloud: the same. (HOOK, see above.)
+float3 compactPreviousCenter(uint i, float3 now) {
+    return now;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void atheneaCompactMotion(uint3 lid: SV_GroupThreadID, uint3 gid: SV_GroupID) {
+    const uint count = min(sortCount[1], compactParams.capacity);
+    for (uint pass = 0u; pass < kCompactRounds; ++pass) {
+        const uint slot = (gid.x * kCompactRounds + pass) * kCompactWorkgroup + lid.x;
+        if (slot >= count) {
+            return;
+        }
+        const uint entry = rec0[slot];
+        if (entry == kCompactNone) {
+            compactMotionOut[slot] = 0u;
+            continue;
+        }
+        const uint i = loadIndexOf(entry);
+        const float3 now = positionOf(i);
+        const float3 v = toView(now);
+        const float2 px = float2(compactParams.focal.x * v.x / v.z + compactParams.focal.z,
+                                 compactParams.focal.y * v.y / v.z + compactParams.focal.w);
+        const float2 ndc = float2(px.x / compactParams.viewport.x * 2.0 - 1.0, 1.0 - px.y / compactParams.viewport.y * 2.0);
+        const float3 was = compactPreviousCenter(i, now);
+        const float4 clip = compactMotion.prev0 * was.x + compactMotion.prev1 * was.y + compactMotion.prev2 * was.z + compactMotion.prev3;
+        float2 motion = float2(1.0e4);
+        if (clip.w > 1.0e-6) {
+            motion = (clip.xy / clip.w - ndc) * compactMotion.halfSize;
+        }
+        compactMotionOut[slot] = (f32tof16(motion.x) & 0xFFFFu) | (f32tof16(motion.y) << 16u);
+    }
+}
+
+struct CompactVertexOutMotion {
+    float4 position : SV_Position;
+    nointerpolation float4 rgba : COLOR0;
+    float2 uv : TEXCOORD0;
+    nointerpolation float adjusted : TEXCOORD1;
+    float2 offset : TEXCOORD2;
+    nointerpolation uint slot : TEXCOORD3;
+    nointerpolation float load : TEXCOORD4;
+    nointerpolation float2 motion : TEXCOORD5;
+};
+
+[shader("vertex")]
+CompactVertexOutMotion atheneaCompactVertexMotion(uint vertexId: SV_VertexID, uint instanceId: SV_InstanceID) {
+    const CompactVertexOut o = compactVertexOf(vertexId, instanceId);
+    float2 motion = float2(0.0);
+    if (compactMotion.valid != 0u) {
+        const uint m = compactMotionIn[instanceId];
+        motion = float2(f16tof32(m & 0xFFFFu), f16tof32(m >> 16u));
+    }
+    // The jitter in NDC (y up: px y down).
+    const float2 jitter = float2(2.0, -2.0) * compactMotion.jitterPx / compactParams.viewport.xy;
+    const CompactVertexOutMotion r = { float4(o.position.xy + jitter * o.position.w, o.position.zw), o.rgba, o.uv,
+                                       o.adjusted, o.offset, o.slot, o.load, motion };
+    return r;
+}
+
+struct CompactFragmentOutMotion {
+    float4 color : SV_Target0;
+    float4 motion : SV_Target1;
+};
+
+[shader("fragment")]
+CompactFragmentOutMotion atheneaCompactFragmentMotion(CompactVertexOutMotion v) {
+    const CompactVertexOut base = { v.position, v.rgba, v.uv, v.adjusted, v.offset, v.slot, v.load };
+    const float4 c = compactFragmentOf(base);
+    const CompactFragmentOutMotion o = { c, float4(v.motion * c.a, 0.0, c.a) };
+    return o;
+}
+#endif // COMPACT_COMPUTE_ONLY

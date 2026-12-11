@@ -12,10 +12,11 @@ default = ["antisplat", "ksplat", "ply", "rad", "athc", "sogs", "spz", "csplat",
 antisplat = []
 ksplat = []
 ply = []
-rad = ["dep:miniz_oxide"]
+rad = ["dep:flate2"]
+# athc keeps miniz_oxide: its sections' deflate streams are written and read with it.
 athc = ["dep:miniz_oxide"]
 sogs = ["dep:zip", "dep:image"]
-spz = ["dep:miniz_oxide"]
+spz = ["dep:flate2", "dep:ruzstd"]
 csplat = []
 gsplat = []
 quick_lod = ["gsplat"]
@@ -28,7 +29,9 @@ anyhow.workspace = true
 glam.workspace = true
 half.workspace = true
 ordered-float.workspace = true
+flate2 = { workspace = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 serde.workspace = true
 smallvec.workspace = true
 itertools.workspace = true
@@ -41,3 +44,5 @@ space.workspace = true
 
 [lints]
 workspace = true
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }

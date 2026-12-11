@@ -40,6 +40,13 @@ export interface InputPlane {
   readonly rod: Rect;
   /** Numbers that travelled with the picture (a track, a measurement). */
   readonly values?: ReadonlyMap<string, readonly number[]>;
+  /**
+   * The frame this plane is of: the request's time, or another a clip's
+   * alsoFrames asked for (the request's own when the host had to clamp).
+   */
+  readonly time?: number;
+  /** The frame alsoFrames asked for, where the host clamped it to `time`. */
+  readonly asked?: number;
 }
 
 export interface OutputPlane {
@@ -49,6 +56,17 @@ export interface OutputPlane {
 
 export class RenderRequest {
   time = 0;
+  /**
+   * The frame the whole render is for (aofx RenderRequest::playheadTime):
+   * `time` unless this node renders for a frame a node below reads beside
+   * the current one. State kept between frames advances only when equal.
+   */
+  playheadTime = Number.NaN;
+  /**
+   * Bumped by the host's temporal reset (aofx RenderRequest::resetEpoch):
+   * an effect holding state between frames starts over when it changes.
+   */
+  resetEpoch = 0;
   scaleX = 1;
   scaleY = 1;
   /** The node's stable name; key `keep` buffers on it, not on the effect. */
@@ -73,8 +91,30 @@ export class RenderRequest {
     this.outputRod = window;
   }
 
+  /** The clip's plane at the frame being rendered. */
   input(clip: string, plane = "Color"): InputPlane | undefined {
-    return this.inputs.find((i) => i.clip === clip && i.plane === plane);
+    return this.inputs.find(
+      (i) =>
+        i.clip === clip &&
+        i.plane === plane &&
+        i.asked === undefined &&
+        (i.time === undefined || i.time === this.time),
+    );
+  }
+
+  /**
+   * The clip's plane at another frame its alsoFrames asked for (aofx
+   * RenderRequest::inputAt); the current frame's where the host clamped.
+   */
+  inputAt(clip: string, time: number, plane = "Color"): InputPlane | undefined {
+    return (
+      this.inputs.find(
+        (i) => i.clip === clip && i.plane === plane && i.time === time,
+      ) ??
+      this.inputs.find(
+        (i) => i.clip === clip && i.plane === plane && i.asked === time,
+      )
+    );
   }
 
   output(plane = "Color"): OutputPlane | undefined {

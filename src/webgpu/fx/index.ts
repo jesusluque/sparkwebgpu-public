@@ -9,7 +9,7 @@ export type { BoundBuffer, RunBuffers, RunUniforms } from "./Gpu";
 export { FxGraph, isSource } from "./FxGraph";
 export type { FxContext, FxInput, FxNode, FxSource, Rendered } from "./FxGraph";
 export { FxChain } from "./FxChain";
-export type { FxStep } from "./FxChain";
+export type { FxFrame, FxStep } from "./FxChain";
 export { TextureBridge, bridgeFormats } from "./TextureBridge";
 export type { BridgeOptions } from "./TextureBridge";
 export {
@@ -32,6 +32,7 @@ export { Merge, MERGE_OPERATIONS } from "./effects/Merge";
 export { Transform, TRANSFORM_FILTERS } from "./effects/Transform";
 export { CornerPin, CornerPinSS } from "./effects/CornerPin";
 export { Bloom, bloomLevels, BLOOM_MAX_LEVELS } from "./effects/Bloom";
+export { TemporalAA, type TaaHistory } from "./effects/TemporalAA";
 export {
   CheckerBoard,
   ColorBars,
@@ -56,6 +57,7 @@ import {
 import { Grade } from "./effects/Grade";
 import { Invert } from "./effects/Invert";
 import { Merge } from "./effects/Merge";
+import { TemporalAA } from "./effects/TemporalAA";
 import { Transform } from "./effects/Transform";
 
 /** One instance of every example effect, by identifier. */
@@ -65,6 +67,7 @@ export function exampleEffects() {
     new Crop(),
     new Blur(),
     new Bloom(),
+    new TemporalAA(),
     new Grade(),
     new Merge(),
     new Transform(),

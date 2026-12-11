@@ -46,10 +46,10 @@ To have `spark.webgpu` from the constructor on, load the backend first, with `aw
 ```typescript
 import { SparkRenderer, loadWebGPU } from "@sparkjsdev/spark";
 await loadWebGPU();
-// or: import { WgpuSplatRenderer, fx } from "@sparkjsdev/spark/webgpu";
+// or: import { WgpuSplatRenderer, fx } from "sparkwebgpu/webgpu";
 ```
 
-`loadWebGPU()` resolves to the `"@sparkjsdev/spark/webgpu"` module, which holds the WebGPU-only API: `WgpuSplatRenderer`, `GpuSplatSource`, `WgpuLod`, `WgpuSplatPager`, `WgpuReadTarget`, `WgpuCubeMap`, `fx`, `SplatAttributes`, `capabilitiesOf`, `splatRequiredLimits` and the rest. With an import map, map `"@sparkjsdev/spark/webgpu"` to `spark.webgpu.module.js`; `spark.module.js` finds it on its own.
+`loadWebGPU()` resolves to the `"sparkwebgpu/webgpu"` module, which holds the WebGPU-only API: `WgpuSplatRenderer`, `GpuSplatSource`, `WgpuLod`, `WgpuSplatPager`, `WgpuReadTarget`, `WgpuCubeMap`, `fx`, `SplatAttributes`, `capabilitiesOf`, `splatRequiredLimits` and the rest. With an import map, map `"sparkwebgpu/webgpu"` to `spark.webgpu.module.js`; `spark.module.js` finds it on its own.
 
 ## Browser support
 
@@ -127,7 +127,7 @@ A WebGPU device gets the spec's default limits unless it asks for more, and thre
 Ask the adapter for its limits with `splatRequiredLimits`:
 
 ```typescript
-import { splatRequiredLimits } from "@sparkjsdev/spark/webgpu";
+import { splatRequiredLimits } from "sparkwebgpu/webgpu";
 
 const adapter = await navigator.gpu.requestAdapter();
 const renderer = new THREE.WebGPURenderer({

@@ -22,9 +22,13 @@ import {
   COMPACT_PLANE_WIDTHS,
   NODE_RECORD_WORDS,
   RECORD_FIELDS,
+  SKIN_BYTES,
+  SKIN_PLANE,
+  SKIN_RECORD_AT,
   compactBases,
   compactPlaneOffset,
   headWord10,
+  nodeRecordWords,
   packRunRecords,
   runPlaneOffsets,
 } from "./compactRecords";
@@ -37,9 +41,10 @@ export const NODE_HEAD_WORDS = 16;
 export const PAGE_PLACES = 4096;
 
 /** Each field's byte offset in a record, by plane name. */
-export function nodeRecordLayout(): Record<string, number> {
+export function nodeRecordLayout(skinned = false): Record<string, number> {
   const words: Record<string, number> = {};
   for (const [name, , at] of RECORD_FIELDS) words[name] = at;
+  if (skinned) words.skin = SKIN_RECORD_AT;
   return words;
 }
 
@@ -748,6 +753,10 @@ export class CompactNodePool {
     clusterBase: number;
   }[] = [];
   private headBytes: number;
+  /** A skinned asset's records (thread DD): the skin plane in them. */
+  readonly skinned: boolean;
+  /** Words a record (NODE_RECORD_WORDS, or 15 skinned). */
+  readonly recordWords: number;
 
   constructor(
     readonly device: GPUDevice,
@@ -760,6 +769,8 @@ export class CompactNodePool {
   ) {
     if (!pieces.length) throw new Error("CompactNodePool: no piece");
     const first = pieces[0];
+    this.skinned = Boolean(first.skinned);
+    this.recordWords = nodeRecordWords(this.skinned);
     const tables: number[] = [];
     const placed = new Map<Uint32Array, number>();
     const push = (w: Uint32Array) => {
@@ -805,7 +816,7 @@ export class CompactNodePool {
     this.buffer = this.createBuffer(this.capacity);
     device.queue.writeBuffer(this.buffer, 0, tableWords);
     device.queue.writeBuffer(this.buffer, this.headTable * 4, heads);
-    const words = nodeRecordLayout();
+    const words = nodeRecordLayout(this.skinned);
     const layout: CompactLayout = {
       count: this.capacity,
       chunks: 0,
@@ -823,6 +834,8 @@ export class CompactNodePool {
       curvature: pieces.every((p) => p.curvature),
       normalBits: first.normalBits,
       weightBits: first.weightBits,
+      zonal: first.zonal,
+      skinned: this.skinned,
       words: {
         ...words,
         weightsStride: 4,
@@ -836,7 +849,7 @@ export class CompactNodePool {
         slotNodes: 0,
         slotWords: 0,
         slotsBase: this.recordsBase,
-        nodeWords: NODE_RECORD_WORDS,
+        nodeWords: this.recordWords,
         headTable: this.headTable,
       },
     };
@@ -846,7 +859,7 @@ export class CompactNodePool {
   private createBuffer(capacity: number) {
     return this.device.createBuffer({
       label: "compact nodes",
-      size: (this.recordsBase + capacity * NODE_RECORD_WORDS) * 4,
+      size: (this.recordsBase + capacity * this.recordWords) * 4,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
@@ -858,8 +871,8 @@ export class CompactNodePool {
     return {
       tables: this.headTable * 4,
       heads: this.headBytes,
-      records: this.capacity * NODE_RECORD_WORDS * 4,
-      total: (this.recordsBase + this.capacity * NODE_RECORD_WORDS) * 4,
+      records: this.capacity * this.recordWords * 4,
+      total: (this.recordsBase + this.capacity * this.recordWords) * 4,
     };
   }
 
@@ -930,7 +943,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
       },
     });
     const n = moves.length >> 1;
-    const threads = n * NODE_RECORD_WORDS;
+    const threads = n * this.recordWords;
     const groups = Math.ceil(threads / 64);
     const gx = Math.min(groups, 65535);
     const gy = Math.ceil(groups / gx);
@@ -954,7 +967,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     d.queue.writeBuffer(
       ub,
       0,
-      new Uint32Array([n, this.recordsBase, NODE_RECORD_WORDS, gx * 64]),
+      new Uint32Array([n, this.recordsBase, this.recordWords, gx * 64]),
     );
     const pass = enc.beginComputePass({ label: "node pool moves" });
     pass.setPipeline(this.movePipeline);
@@ -984,10 +997,9 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     const buffer = this.createBuffer(next);
     const enc = this.device.createCommandEncoder({ label: "node pool resize" });
     const keep =
-      (this.recordsBase + Math.min(next, this.capacity) * NODE_RECORD_WORDS) *
-      4;
+      (this.recordsBase + Math.min(next, this.capacity) * this.recordWords) * 4;
     enc.copyBufferToBuffer(this.buffer, 0, buffer, 0, keep);
-    const R = NODE_RECORD_WORDS * 4;
+    const R = this.recordWords * 4;
     let movesBuffer: GPUBuffer | null = null;
     if (moves && moves.length > 2 * 64) {
       // Many moves (a still frame's pool given back): one dispatch, a
@@ -1023,7 +1035,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
    * the same order; a run of consecutive slots is one writeBuffer.
    */
   writeRecords(slots: Uint32Array, records: Uint8Array) {
-    const R = NODE_RECORD_WORDS * 4;
+    const R = this.recordWords * 4;
     let k = 0;
     let writes = 0;
     while (k < slots.length) {
@@ -1031,7 +1043,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
       while (j < slots.length && slots[j] === slots[j - 1] + 1) j++;
       this.device.queue.writeBuffer(
         this.buffer,
-        (this.recordsBase + slots[k] * NODE_RECORD_WORDS) * 4,
+        (this.recordsBase + slots[k] * this.recordWords) * 4,
         records,
         k * R,
         (j - k) * R,
@@ -1060,7 +1072,9 @@ export function packPageRecords(
   first: number,
 ) {
   const offs = planeOffsets(n);
-  const R = NODE_RECORD_WORDS * 4;
+  // A skinned section (thread DD, 80 bytes a node): the skin plane too.
+  const skinned = raw.length >= 80 * n;
+  const R = nodeRecordWords(skinned) * 4;
   for (let k = 0; k < places.length; k++) {
     const place = places[k];
     const at = (first + k) * R;
@@ -1068,11 +1082,16 @@ export function packPageRecords(
       const from = src + place * w;
       for (let b = 0; b < w; b++) out[at + off + b] = raw[from + b];
     }
+    if (skinned) {
+      const from = compactPlaneOffset(SKIN_PLANE, n) + place * SKIN_BYTES;
+      for (let b = 0; b < SKIN_BYTES; b++)
+        out[at + SKIN_RECORD_AT + b] = raw[from + b];
+    }
     const origin = (originBase + place * 65536) >>> 0;
-    out[at + 40] = origin & 0xff;
-    out[at + 41] = (origin >>> 8) & 0xff;
-    out[at + 42] = (origin >>> 16) & 0xff;
-    out[at + 43] = (origin >>> 24) & 0xff;
+    out[at + R - 4] = origin & 0xff;
+    out[at + R - 3] = (origin >>> 8) & 0xff;
+    out[at + R - 2] = (origin >>> 16) & 0xff;
+    out[at + R - 1] = (origin >>> 24) & 0xff;
   }
 }
 
@@ -1142,14 +1161,19 @@ export function unpackRunsContainer(
   const { n, run, runs } = h;
   const input = new Uint8Array(6 * n + TRAVERSAL_BYTES * n);
   input.set(travRaw.subarray(0, TRAVERSAL_BYTES * n), 6 * n);
-  const raw = full ? new Uint8Array(64 * n) : null;
-  if (raw) raw.set(travRaw.subarray(0, TRAVERSAL_BYTES * n), GPU_BYTES * n);
   const planes: Uint8Array[] = [];
+  let raw: Uint8Array | null = null;
   for (let r = 0; r < runs; r++) {
     const [a, b] = runSpan(h, r);
     const p = inflateSync(c.subarray(a, b));
     planes.push(p);
     const m = runCount(n, run, r);
+    // A skinned page's runs hold the skin plane (thread DD): 56 bytes a node.
+    const skinned = p.length >= (GPU_BYTES + SKIN_BYTES) * m;
+    if (full && !raw) {
+      raw = new Uint8Array((skinned ? 80 : 64) * n);
+      raw.set(travRaw.subarray(0, TRAVERSAL_BYTES * n), GPU_BYTES * n);
+    }
     const offs = runPlaneOffsets(m);
     // The positions (planes 0-2, 2 bytes each) into the traversal's input.
     for (let k = 0; k < 3; k++) {
@@ -1163,6 +1187,11 @@ export function unpackRunsContainer(
           compactPlaneOffset(k, n) + r * run * w,
         );
       }
+      if (skinned)
+        raw.set(
+          p.subarray(offs[15], offs[15] + SKIN_BYTES * m),
+          compactPlaneOffset(SKIN_PLANE, n) + r * run * SKIN_BYTES,
+        );
     }
   }
   return { input, raw, planes };

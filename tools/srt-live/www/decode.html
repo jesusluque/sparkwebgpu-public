@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HEVC decode test</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; background: #111; color: #ddd; }
+  h1 { font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  td { border-bottom: 1px solid #333; padding: 3px 4px; vertical-align: top; }
+  .ok { color: #7d7; } .no { color: #e77; }
+  button { font-size: 15px; padding: 8px 14px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>HEVC decode test (WebCodecs, real frames)</h1>
+<p id="state">running…</p>
+<table id="out"></table>
+<button id="again">Run again</button>
+<script type="module">
+// Real decodes of one all-intra Main 8-bit 4:2:0 frame per size (libx265,
+// Annex B with the parameter sets in band), whatever isConfigSupported says.
+// Each decoded luma plane (VideoFrame.copyTo) is checked bit for bit against
+// the Mac's decode (CRC-32 in manifest.json). Then the decode rate of 1080p
+// frames back to back, and the time to copy their luma out.
+const out = document.getElementById("out");
+const report = { when: new Date().toISOString(), ua: navigator.userAgent, sizes: [] };
+const row = (name, ok, detail = "") => {
+  const tr = out.insertRow();
+  tr.insertCell().textContent = name;
+  const c = tr.insertCell();
+  c.textContent = ok ? "yes" : "no";
+  c.className = ok ? "ok" : "no";
+  tr.insertCell().textContent = detail;
+};
+const CRC = new Int32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+function crc32(bytes) {
+  let c = -1;
+  for (let i = 0; i < bytes.length; i++) c = CRC[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+
+/** Decodes `chunks` with one decoder; resolves with the frames' results. */
+function decodeAll(config, data, count, onFrame) {
+  return new Promise((resolve, reject) => {
+    const pending = [];
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        pending.push(Promise.resolve(onFrame(frame)).finally(() => frame.close()));
+      },
+      error: (e) => reject(e),
+    });
+    decoder.configure(config);
+    for (let i = 0; i < count; i++)
+      decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: i * 33333, data }));
+    decoder.flush().then(async () => {
+      decoder.close();
+      resolve(await Promise.all(pending));
+    }, reject);
+  });
+}
+
+async function luma(frame, w, h) {
+  const buf = new Uint8Array(frame.allocationSize());
+  const t0 = performance.now();
+  const layout = await frame.copyTo(buf);
+  const ms = performance.now() - t0;
+  const y = new Uint8Array(w * h);
+  for (let r = 0; r < h; r++)
+    y.set(buf.subarray(layout[0].offset + r * layout[0].stride, layout[0].offset + r * layout[0].stride + w), r * w);
+  return { y, ms, format: frame.format, coded: [frame.codedWidth, frame.codedHeight],
+    visible: frame.visibleRect && [frame.visibleRect.width, frame.visibleRect.height] };
+}
+
+async function run() {
+  out.textContent = "";
+  report.sizes = [];
+  const manifest = await (await fetch("hevc/manifest.json")).json();
+  for (const m of manifest) {
+    const data = new Uint8Array(await (await fetch(`hevc/${m.file}`)).arrayBuffer());
+    const codec = `hvc1.1.6.L${m.level}.B0`;
+    const config = { codec, codedWidth: m.w, codedHeight: m.h, hardwareAcceleration: "prefer-hardware" };
+    const r = { file: m.file, w: m.w, h: m.h, codec };
+    try { r.configSupported = (await VideoDecoder.isConfigSupported(config)).supported; } catch (e) { r.configSupported = String(e); }
+    try {
+      const t0 = performance.now();
+      const [f] = await decodeAll(config, data, 1, (frame) => luma(frame, m.w, m.h));
+      r.ms = performance.now() - t0;
+      if (!f) throw new Error("no frame out");
+      r.format = f.format; r.coded = f.coded; r.visible = f.visible; r.copyMs = f.ms;
+      r.crcOk = crc32(f.y) === m.lumaCrc;
+      let sum = 0;
+      for (let i = 0; i < f.y.length; i++) sum += f.y[i];
+      r.lumaMeanDiff = (sum - m.lumaSum) / f.y.length;
+      row(`${m.w}x${m.h} ${codec}`, r.crcOk, `${f.format} coded ${f.coded.join("x")}, luma ${r.crcOk ? "exact" : `DIFFERS (mean ${r.lumaMeanDiff.toFixed(3)})`}, ${r.ms.toFixed(0)} ms, copyTo ${f.ms.toFixed(1)} ms, isConfigSupported ${r.configSupported}`);
+    } catch (e) {
+      r.error = String(e);
+      row(`${m.w}x${m.h} ${codec}`, false, `${r.error} (isConfigSupported ${r.configSupported})`);
+    }
+    report.sizes.push(r);
+  }
+  // Rate: 120 1080p frames back to back, only decoding; then with the luma copied out.
+  const m = manifest.find((x) => x.w === 1920 && x.h === 1080);
+  const data = new Uint8Array(await (await fetch(`hevc/${m.file}`)).arrayBuffer());
+  const config = { codec: `hvc1.1.6.L${m.level}.B0`, codedWidth: 1920, codedHeight: 1080, hardwareAcceleration: "prefer-hardware" };
+  for (const copy of [false, true]) {
+    try {
+      const t0 = performance.now();
+      const res = await decodeAll(config, data, 120, (frame) => (copy ? luma(frame, 1920, 1080).then((f) => f.ms) : 0));
+      const secs = (performance.now() - t0) / 1000;
+      const fps = res.length / secs;
+      const copyMs = copy ? res.reduce((a, b) => a + b, 0) / res.length : null;
+      report[copy ? "rateWithCopy" : "rate"] = { frames: res.length, secs, fps, copyMs };
+      row(`1080p rate${copy ? " + copyTo" : ""}`, res.length === 120, `${fps.toFixed(0)} frames/s (${res.length} in ${secs.toFixed(2)} s)${copy ? `, copyTo ${copyMs.toFixed(1)} ms each` : ""}`);
+    } catch (e) {
+      row(`1080p rate${copy ? " + copyTo" : ""}`, false, String(e));
+    }
+  }
+  try {
+    await fetch("/report", { method: "POST", body: JSON.stringify(report) });
+    document.getElementById("state").textContent = "done; results sent to the Mac.";
+  } catch {
+    document.getElementById("state").textContent = "done (could not send the results).";
+  }
+}
+document.getElementById("again").onclick = run;
+run().catch((e) => { document.getElementById("state").textContent = `failed: ${e}`; });
+</script>
+</body>
+</html>

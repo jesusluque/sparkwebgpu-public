@@ -1603,6 +1603,7 @@ pub fn widen_merged(block: &mut AthcBlock, edge: f32) {
 /// thinnest axis third.
 pub fn orient_merged(block: &mut AthcBlock) {
     let normals = !block.normals.is_empty();
+    let zonal = block.n > 0 && block.transfer.len() == 5 * block.n;
     for i in 0..block.n {
         let w = &mut block.shape[i * 4..i * 4 + 4];
         let q = decode_quaternion(w[0]);
@@ -1635,9 +1636,29 @@ pub fn orient_merged(block: &mut AthcBlock) {
             continue;
         }
         let q = Quat::from_mat3(&Mat3::from_cols(axes[0], axes[1], axes[2])).normalize();
+        let q_was = decode_quaternion(w[0]);
         w[0] = encode_quaternion(q.to_array());
         w[1] = pack_halves(ln[0], ln[1]);
         w[2] = pack_halves(ln[2], high_half(w[2]));
+        // A zonal transfer's lobes and bits are in the gaussian's frame
+        // (thread DD): turned with it.
+        if zonal {
+            let to = decode_quaternion(block.shape[i * 4]);
+            let t = &mut block.transfer[5 * i..5 * i + 5];
+            let mut z = [0f32; 10];
+            for k in 0..10 {
+                z[k] = if k % 2 == 0 { low_half(t[k / 2]) } else { high_half(t[k / 2]) };
+            }
+            crate::athc_build::turn_zonal_lobes(q_was, to, &mut z);
+            for k in 0..5 {
+                t[k] = pack_halves(z[2 * k], z[2 * k + 1]);
+            }
+            if block.shadow_bits.len() == 2 * block.n {
+                let sb = [block.shadow_bits[2 * i], block.shadow_bits[2 * i + 1]];
+                let nb = crate::athc_build::turn_frame_bits(q_was, to, sb);
+                block.shadow_bits[2 * i..2 * i + 2].copy_from_slice(&nb);
+            }
+        }
     }
 }
 

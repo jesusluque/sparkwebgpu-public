@@ -110,6 +110,13 @@ const TABLE_ASSET_CODEBOOK = 8;
 const TABLE_ASSET_MATERIALS = 16;
 /** v3: the occlusion codebook in the asset table. */
 const TABLE_ASSET_OCCLUSION = 32;
+/** Thread DD: a zonal transfer (no basis), and the skin plane. */
+const TABLE_ZONAL = 64;
+const TABLE_SKINNED = 128;
+/** The skin plane (thread DD): plane 39, after the v3 planes, 16 bytes a node. */
+export const COMPACT_P_SKIN = 39;
+export const COMPACT_SKIN_PLANE_BYTES = 16;
+export const COMPACT_NODE_BYTES_SKINNED = 80;
 
 /** Byte offset of plane k in a section of n nodes. */
 export { compactPlaneOffset };
@@ -135,6 +142,10 @@ export interface CompactPieceTables {
   assetName: string;
   /** Which of the asset's bases (thread CX; 0 the first, word 20, 0 before). */
   basisIndex: number;
+  /** A zonal transfer's scales (thread DD, words 21-23), else null. */
+  zonal: [number, number, number] | null;
+  /** The skin plane (thread DD). */
+  skinned: boolean;
 }
 
 /** An asset's shared compact tables (rust athc_compact CompactAsset, `.cmpa`). */
@@ -185,9 +196,16 @@ export function parseCompactTables(bytes: Uint8Array): CompactPieceTables {
     );
   }
   const v2 = w[1] === 2;
+  const skinned = !v2 && (w[10] & TABLE_SKINNED) !== 0;
   if (
-    w[2] !== (v2 ? COMPACT_NODE_BYTES_V2 : COMPACT_NODE_BYTES) ||
-    w[3] !== (v2 ? COMPACT_PLANES_V2 : COMPACT_PLANE_WIDTHS.length)
+    w[2] !==
+      (v2
+        ? COMPACT_NODE_BYTES_V2
+        : skinned
+          ? COMPACT_NODE_BYTES_SKINNED
+          : COMPACT_NODE_BYTES) ||
+    w[3] !==
+      (v2 ? COMPACT_PLANES_V2 : COMPACT_PLANE_WIDTHS.length + (skinned ? 1 : 0))
   ) {
     throw new Error("compact tables: another layout");
   }
@@ -211,6 +229,15 @@ export function parseCompactTables(bytes: Uint8Array): CompactPieceTables {
     assetId: BigInt(w[16]) | (BigInt(w[17]) << 32n),
     assetName: new TextDecoder().decode(name),
     basisIndex: w.length > 20 ? w[20] : 0,
+    zonal:
+      w[10] & TABLE_ZONAL
+        ? (Array.from(new Float32Array(w.slice(21, 24).buffer)) as [
+            number,
+            number,
+            number,
+          ])
+        : null,
+    skinned,
   };
 }
 
@@ -338,13 +365,18 @@ export function compactChildPages(
 }
 
 /** Where each GPU plane sits in a slot of `slotNodes` (words), and its size. */
-export function compactSlotLayout(slotNodes: number) {
+export function compactSlotLayout(slotNodes: number, skinned = false) {
   const words: Record<string, number> = {};
   let at = SLOT_HEAD_WORDS;
   GPU_PLANES.forEach((name, k) => {
     words[name] = at;
     at = Math.ceil((at + (COMPACT_PLANE_WIDTHS[k] * slotNodes) / 4) / 16) * 16;
   });
+  // A skinned pool's slots (thread DD): the skin plane last.
+  if (skinned) {
+    words.skin = at;
+    at = Math.ceil((at + (COMPACT_SKIN_PLANE_BYTES * slotNodes) / 4) / 16) * 16;
+  }
   return { words, slotWords: at };
 }
 
@@ -389,7 +421,10 @@ export class CompactPagePool {
       if (
         p.normalBits !== first.normalBits ||
         p.weightBits !== first.weightBits ||
-        p.linear !== first.linear
+        p.linear !== first.linear ||
+        p.skinned !== first.skinned ||
+        Boolean(p.zonal) !== Boolean(first.zonal) ||
+        p.zonal?.some((v, k) => v !== first.zonal?.[k])
       ) {
         throw new Error("CompactPagePool: the pieces' codes differ");
       }
@@ -419,7 +454,7 @@ export class CompactPagePool {
       });
     }
     this.tableWords = Math.ceil(tables.length / 16) * 16;
-    const { words, slotWords } = compactSlotLayout(slotNodes);
+    const { words, slotWords } = compactSlotLayout(slotNodes, first.skinned);
     this.slotWords = slotWords;
     this.slotsBase = this.tableWords;
     const bytes = (this.tableWords + slots * slotWords) * 4;
@@ -452,6 +487,8 @@ export class CompactPagePool {
       curvature: pieces.every((p) => p.curvature),
       normalBits: first.normalBits,
       weightBits: first.weightBits,
+      zonal: first.zonal,
+      skinned: first.skinned,
       words: {
         ...words,
         weightsStride: words.weights1 - words.weights,
@@ -488,9 +525,12 @@ export class CompactPagePool {
         `CompactPagePool: a page of ${n} in slots of ${this.slotNodes}`,
       );
     }
+    const skinned = Boolean(this.cloud.layout.skinned);
     if (
-      raw.length !== n * COMPACT_NODE_BYTES &&
-      raw.length !== n * COMPACT_NODE_BYTES_V2
+      skinned
+        ? raw.length !== n * COMPACT_NODE_BYTES_SKINNED
+        : raw.length !== n * COMPACT_NODE_BYTES &&
+          raw.length !== n * COMPACT_NODE_BYTES_V2
     ) {
       throw new Error(`CompactPagePool: ${raw.length} bytes for ${n} nodes`);
     }
@@ -508,6 +548,13 @@ export class CompactPagePool {
       const len = COMPACT_PLANE_WIDTHS[k] * n;
       out.set(raw.subarray(from, from + len), words[name] * 4);
     });
+    if (skinned) {
+      const from = compactPlaneOffset(COMPACT_P_SKIN, n);
+      out.set(
+        raw.subarray(from, from + COMPACT_SKIN_PLANE_BYTES * n),
+        words.skin * 4,
+      );
+    }
     this.device.queue.writeBuffer(
       this.buffer,
       (this.slotsBase + slot * this.slotWords) * 4,
@@ -900,14 +947,26 @@ export class CompactBandStreamer {
     runBytes: 0,
   };
 
+  /** A skinned asset (thread DD): no bind-pose culls. */
+  readonly skinned: boolean;
+  readonly options: CompactBandOptions;
+
   constructor(
     readonly device: GPUDevice,
     pieces: CompactPiece[],
-    readonly options: CompactBandOptions,
+    given: CompactBandOptions,
   ) {
+    const tables = pieces.map((p) => compactTablesOf(p, given.asset));
+    // A skinned asset (thread DD): its nodes move, so nothing culls by its
+    // bind pose -- no back-face cones, no occlusion masks, no frustum (the
+    // trees' spheres are widened to every pose of its clips instead).
+    this.skinned = tables.some((t) => t.skinned);
+    const options: CompactBandOptions = this.skinned
+      ? { ...given, backCull: false, occlusion: false, frustum: null }
+      : given;
+    this.options = options;
     this.slotNodes = options.slotNodes ?? 3072;
     this.tau = options.tau ?? 1;
-    const tables = pieces.map((p) => compactTablesOf(p, options.asset));
     this.tablesV3 = tables.some((t) => t.version >= 3);
     const np = options.nodePool;
     if (np) {
@@ -969,6 +1028,7 @@ export class CompactBandStreamer {
           urls: pieces.map(() => ""),
           runFetchers: np.runFetchers ?? 12,
           loadMarks: np.loadMarks === true,
+          recordWords: pool.recordWords,
         });
       } else if (
         pieces.some((p) => {
@@ -1748,7 +1808,7 @@ export class CompactBandStreamer {
     }
     // Packed group by group (a page, or a page's run: one inflate each),
     // straight into slot order.
-    const R = NODE_RECORD_WORDS * 4;
+    const R = (this.pool as CompactNodePool).recordWords * 4;
     const records = new Uint8Array(gotN * R);
     const dropped: number[] = [];
     let j = 0;
@@ -2778,7 +2838,7 @@ export class CompactBandStreamer {
           ((this.remote
             ? (this.remoteStats.nodesHeld as number)
             : this.nodes?.used) ?? 0) *
-          NODE_RECORD_WORDS *
+          ((this.pool as CompactNodePool).recordWords ?? NODE_RECORD_WORDS) *
           4,
         cpuTraversal,
         cpuCompressed:

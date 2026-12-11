@@ -1,0 +1,22 @@
+[package]
+name = "spark-lodcut-capi"
+version = "0.1.0"
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "A C ABI over spark-lib's compact paged LoD cut (lod_cut, compact_pool)"
+
+[lib]
+name = "spark_lodcut"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+spark-lib = { path = "../spark-lib", default-features = false, features = ["athc", "gsplat"] }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

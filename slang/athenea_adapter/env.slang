@@ -28,31 +28,44 @@ module env;
 import athenea.light.lights;
 import athenea.light.environment;
 import athenea.material.microfacet;
+// Last: under COMPACT_COMPUTE_ONLY it declares envParams, laid out after
+// every buffer, lights.slang's iesRecords/iesValues (unused here) included.
+import athenea_adapter.env_params;
 
 public static const uint kAtheneaEnvGroup = 64;
 public static const uint kAtheneaMipGroup = 16;
 
-public struct AtheneaEnvParams {
-    public uint  domes;          ///< 1
-    public uint  level;          ///< sun: the search level; prefilter: the roughness level written
-    public uint  projectLevel;   ///< the level env_project sums over
-    public uint  samples;        ///< prefilter: directions a texel takes
-    public uint  sourceLevel;    ///< prefilter: the coarsest level a sample may read (projectLevel)
-    public uint  baseSide;       ///< the octahedral side of level 0
-    public float roughness;      ///< prefilter: of this level
-    public uint  residualLevel;  ///< the source level the residual copies (the sun's level)
-    public uint  sourceWidth;    ///< the lat-long at level 0
-    public uint  sourceHeight;
-    public uint  residualLevels; ///< mips of the residual
-    public uint  width;          ///< residual / mips: the level written
-    public uint  height;
-    public uint  sourceMipWidth; ///< mips: the level read
-    public uint  sourceMipHeight;
-    public uint  rowThreads;     ///< prefilter: threads a grid row (a level past 65535 groups takes rows)
-    public uint  sourceBase;     ///< the level `skySource`'s level 0 is (AtheneaSky keeps no finer level
-                                 ///< than the sun's: a 4k dome's 170 MB of float mips down to 11)
-};
 
+#ifdef COMPACT_COMPUTE_ONLY
+// A compute-only host (openFXplayer for Argonaut, thread DH): no textures.
+// Every image is rgba32float texels (float4, alpha 1) in a buffer, each
+// level row-major with row 0 at v = 0 (athenea's rows count up from the
+// bottom: AtheneaSky.uploadSource writes the file's top row last), the
+// levels of a chain one after the other, finest first:
+//   skySource  the lat-long's chain from level sourceBase down to 1 x 1:
+//              level L (L >= sourceBase) is max(sourceWidth >> L, 1) x
+//              max(sourceHeight >> L, 1) at skyOffset(L) = the sum of
+//              w(l) x h(l) over sourceBase <= l < L (float4s)
+//   residual   the residual's chain, residualLevels levels: level k is
+//              max((sourceWidth >> residualLevel) >> k, 1) x (the same of
+//              sourceHeight) at residualOffset(k) = the sum over j < k
+//   residualOut  the residual's level 0 (width x height) at offset 0: the
+//              residual buffer, written
+//   mipTarget  atheneaEnvMip's chain, read and written: the level of
+//              sourceMipWidth x sourceMipHeight at mipSourceOffset into the
+//              one of width x height at mipTargetOffset (bind skySource's
+//              chain, then the residual's, as AtheneaSky.encodeMips runs it
+//              level by level)
+StructuredBuffer<LightRecord>          envDome;
+StructuredBuffer<float4>               skySource;
+StructuredBuffer<float4>               residual;
+RWStructuredBuffer<float4>             mipTarget;
+RWStructuredBuffer<float4>             residualOut;
+RWStructuredBuffer<float4>             sunOut;
+StructuredBuffer<float4>               sun;
+RWStructuredBuffer<float4>             shOut;
+RWStructuredBuffer<uint>               texelsOut;
+#else
 StructuredBuffer<LightRecord>          envDome;
 Texture2D<float4>                      skySource;
 Texture2D<float4>                      residual;
@@ -63,6 +76,7 @@ StructuredBuffer<float4>               sun;
 RWStructuredBuffer<float4>             shOut;
 RWStructuredBuffer<uint>               texelsOut;
 ConstantBuffer<AtheneaEnvParams>       envParams;
+#endif
 
 static const float kEnvPi = 3.14159265358979;
 
@@ -119,19 +133,24 @@ void atheneaEnvMip(uint3 tid: SV_DispatchThreadID) {
     }
     for (uint j = 0; j < ty.count; ++j) {
         for (uint i = 0; i < tx.count; ++i) {
+#ifdef COMPACT_COMPUTE_ONLY
+            const float4 texel = mipTarget[envParams.mipSourceOffset +
+                                           (ty.first + j) * envParams.sourceMipWidth + tx.first + i];
+#else
             const float4 texel = skySource.Load(int3(int(tx.first + i), int(ty.first + j), 0));
+#endif
             sum += tx.weights[i] * rowWeights[j] * texel;
         }
     }
+#ifdef COMPACT_COMPUTE_ONLY
+    mipTarget[envParams.mipTargetOffset + tid.y * envParams.width + tid.x] = sum;
+#else
     mipTarget.Store(tid.xy, sum);
+#endif
 }
 
 // ---------------------------------------------------------------------------
 // The dome's texels, as gTextures.textures[record.slot].Load reads them.
-
-float3 sourceLoad(uint x, uint y, uint level) {
-    return skySource.Load(int3(int(x), int(y), int(level - envParams.sourceBase))).rgb;
-}
 
 uint sourceWidthAt(uint level) {
     return max(envParams.sourceWidth >> level, 1u);
@@ -140,6 +159,35 @@ uint sourceWidthAt(uint level) {
 uint sourceHeightAt(uint level) {
     return max(envParams.sourceHeight >> level, 1u);
 }
+
+#ifdef COMPACT_COMPUTE_ONLY
+/// Where level `level` of the sky's chain starts in skySource (float4s).
+uint skyOffset(uint level) {
+    uint at = 0u;
+    for (uint l = envParams.sourceBase; l < level; ++l) {
+        at += sourceWidthAt(l) * sourceHeightAt(l);
+    }
+    return at;
+}
+
+float3 sourceLoad(uint x, uint y, uint level) {
+    return skySource[skyOffset(level) + y * sourceWidthAt(level) + x].rgb;
+}
+
+/// Where level `level` of the residual's chain starts in residual (float4s).
+uint residualOffset(uint level) {
+    uint at = 0u;
+    for (uint k = 0u; k < level; ++k) {
+        at += max((envParams.sourceWidth >> envParams.residualLevel) >> k, 1u) *
+              max((envParams.sourceHeight >> envParams.residualLevel) >> k, 1u);
+    }
+    return at;
+}
+#else
+float3 sourceLoad(uint x, uint y, uint level) {
+    return skySource.Load(int3(int(x), int(y), int(level - envParams.sourceBase))).rgb;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // env_sun.slang
@@ -322,7 +370,11 @@ void atheneaEnvResidual(uint3 tid: SV_DispatchThreadID) {
     const uint dome = 0;
     const LightRecord light = envDome[dome];
     if (light.texture == 0xFFFFFFFFu) {
+#ifdef COMPACT_COMPUTE_ONLY
+        residualOut[tid.y * envParams.width + tid.x] = float4(1.0, 1.0, 1.0, 1.0);
+#else
         residualOut.Store(tid.xy, float4(1.0, 1.0, 1.0, 1.0));
+#endif
         return;
     }
     const float3 rgb = sourceLoad(tid.x, tid.y, envParams.residualLevel);
@@ -333,7 +385,11 @@ void atheneaEnvResidual(uint3 tid: SV_DispatchThreadID) {
         const float3 dir = domeDirection(light, uv);
         sunlit = dot(rgb, kSunGrey) >= sun[dome * 2 + 1].w && dot(dir, disc.xyz) >= cos(kSunWidest);
     }
+#ifdef COMPACT_COMPUTE_ONLY
+    residualOut[tid.y * envParams.width + tid.x] = float4(sunlit ? float3(0.0) : rgb, 1.0);
+#else
     residualOut.Store(tid.xy, float4(sunlit ? float3(0.0) : rgb, 1.0));
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -352,10 +408,18 @@ float3 residualBilinear(float2 uv, uint level) {
     const int x1 = (x0 + 1) % w;
     const int y0 = clamp(int(lo.y), 0, h - 1);
     const int y1 = clamp(int(lo.y) + 1, 0, h - 1);
+#ifdef COMPACT_COMPUTE_ONLY
+    const uint base = residualOffset(level);
+    const float3 v00 = residual[base + uint(y0 * w + x0)].rgb;
+    const float3 v10 = residual[base + uint(y0 * w + x1)].rgb;
+    const float3 v01 = residual[base + uint(y1 * w + x0)].rgb;
+    const float3 v11 = residual[base + uint(y1 * w + x1)].rgb;
+#else
     const float3 v00 = residual.Load(int3(x0, y0, int(level))).rgb;
     const float3 v10 = residual.Load(int3(x1, y0, int(level))).rgb;
     const float3 v01 = residual.Load(int3(x0, y1, int(level))).rgb;
     const float3 v11 = residual.Load(int3(x1, y1, int(level))).rgb;
+#endif
     return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 

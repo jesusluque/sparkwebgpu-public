@@ -318,6 +318,23 @@ export interface SparkRendererOptions {
   lodRaycast?: number;
   lodRaycastIntervalMs?: number;
   /**
+   * Prefetch along the camera's motion: while the view moves, a second
+   * traversal from the pose it will have this many seconds ahead (its
+   * velocity and angular velocity, smoothed, extrapolated) asks for the
+   * chunks that pose needs, after the current view's own, so a turn finds
+   * them resident instead of drawing coarse and refining. Its cut is not
+   * drawn. WebGPU only. 0: off. @default 0.4
+   */
+  lodPrefetchSeconds?: number;
+  /**
+   * "lead": the traversal looks from where the view will be when its cut
+   * lands and its pages arrive; "ahead": a second traversal from there
+   * fetches for it. WebGPU only. @default "ahead"
+   */
+  lodPrefetchMode?: "lead" | "ahead";
+  /** Tests: count the true view's chunks not resident (WebGPU). @default false */
+  lodMeasureView?: boolean;
+  /**
    * Configures an offline render target for the SparkRenderer (as opposed to
    * rendering to the canvas). This is useful for rendering environment maps,
    * additional viewpoints, or video frame rendering.
@@ -476,6 +493,8 @@ export class SparkRenderer extends THREE.Mesh {
   current: SplatAccumulator;
   accumulators: SplatAccumulator[] = [];
 
+  private isDisposed = false;
+
   sorting = false;
   sortDirty = false;
   // Mapping version the latest update produced.
@@ -516,6 +535,9 @@ export class SparkRenderer extends THREE.Mesh {
 
   lodRaycast?: number;
   lodRaycastIntervalMs: number;
+  lodPrefetchSeconds: number;
+  lodPrefetchMode: "lead" | "ahead";
+  lodMeasureView: boolean;
   lastLodRaycastTime = 0;
 
   lodWorker: SplatWorker | null = null;
@@ -528,6 +550,7 @@ export class SparkRenderer extends THREE.Mesh {
   lodIdToSplats: Map<number, PackedSplats | ExtSplats | PagedSplats> =
     new Map();
   lodInitQueue: (PackedSplats | ExtSplats | PagedSplats)[] = [];
+  private lodInitFailed = new WeakSet<PackedSplats | ExtSplats | PagedSplats>();
   lastLod?: {
     pos: THREE.Vector3;
     quat: THREE.Quaternion;
@@ -725,6 +748,9 @@ export class SparkRenderer extends THREE.Mesh {
           : 25000
         : options.lodRaycast;
     this.lodRaycastIntervalMs = options.lodRaycastIntervalMs ?? 500;
+    this.lodPrefetchSeconds = options.lodPrefetchSeconds ?? 0.4;
+    this.lodPrefetchMode = options.lodPrefetchMode ?? "ahead";
+    this.lodMeasureView = options.lodMeasureView ?? false;
 
     this.timer = options.timer ?? new THREE.Timer();
     // Update the timer only when we created it; a passed one is the app's.
@@ -847,6 +873,8 @@ export class SparkRenderer extends THREE.Mesh {
   }
 
   dispose() {
+    this.isDisposed = true;
+
     // @ts-ignore Object3D has a dispose method in Three.js >= r186
     super.dispose?.();
 
@@ -887,11 +915,10 @@ export class SparkRenderer extends THREE.Mesh {
       accumulator.dispose();
     }
 
-    const instances = this.lodInstances.values();
-    this.lodInstances.clear();
-    for (const instance of instances) {
+    for (const instance of this.lodInstances.values()) {
       instance.texture.dispose();
     }
+    this.lodInstances.clear();
 
     if (this.sortWorker) {
       this.sortWorker.dispose();
@@ -907,8 +934,15 @@ export class SparkRenderer extends THREE.Mesh {
     }
   }
 
+  // dispose() rejects the work it interrupts.
+  private dropErrorIfDisposed(error: unknown) {
+    if (!this.isDisposed) {
+      throw error;
+    }
+  }
+
   setDirty() {
-    if (!this.dirty) {
+    if (!this.isDisposed && !this.dirty) {
       this.dirty = true;
       this.onDirty?.();
     }
@@ -939,20 +973,24 @@ export class SparkRenderer extends THREE.Mesh {
         ? renderer.xr.getCamera()
         : camera;
       if (preUpdate) {
-        spark.updateInternal({
-          scene,
-          camera: useCamera,
-          autoUpdate: true,
-        });
+        spark
+          .updateInternal({
+            scene,
+            camera: useCamera,
+            autoUpdate: true,
+          })
+          .catch((error) => spark.dropErrorIfDisposed(error));
       } else {
         if (spark.updateTimeoutId === undefined) {
           spark.updateTimeoutId = setTimeout(() => {
             spark.updateTimeoutId = undefined;
-            spark.updateInternal({
-              scene,
-              camera: useCamera,
-              autoUpdate: true,
-            });
+            spark
+              .updateInternal({
+                scene,
+                camera: useCamera,
+                autoUpdate: true,
+              })
+              .catch((error) => spark.dropErrorIfDisposed(error));
           }, 1);
         }
       }
@@ -961,7 +999,13 @@ export class SparkRenderer extends THREE.Mesh {
     // Determine render target
     const currentRenderTarget = renderer.getRenderTarget();
     const isXRRenderTarget = checkIsXRRenderTarget(currentRenderTarget);
-    if (currentRenderTarget) {
+    // Objects like Reflector reset the renderer's current viewport, so prefer
+    // the camera's own viewport.
+    const viewport =
+      camera.viewport ?? renderer.getCurrentViewport(new THREE.Vector4());
+    if (viewport.z > 1 && viewport.w > 1) {
+      spark.renderSize.set(viewport.z, viewport.w);
+    } else if (currentRenderTarget) {
       spark.renderSize.set(
         currentRenderTarget.width,
         currentRenderTarget.height,
@@ -1108,6 +1152,9 @@ export class SparkRenderer extends THREE.Mesh {
     camera: THREE.Camera;
     autoUpdate: boolean;
   }) {
+    if (this.isDisposed) {
+      return;
+    }
     // On WebGPU, rendering updates (SparkWebGPU).
     if (this.isWebGPU) return;
     const renderer = this.renderer;
@@ -1217,6 +1264,7 @@ export class SparkRenderer extends THREE.Mesh {
 
   private async driveSort() {
     if (
+      this.isDisposed ||
       this.sorting ||
       !this.sortDirty ||
       this.latestMappingVersion !== this.current.mappingVersion ||
@@ -1237,7 +1285,7 @@ export class SparkRenderer extends THREE.Mesh {
     if (now < nextSortTime) {
       this.sortTimeoutId = setTimeout(() => {
         this.sortTimeoutId = undefined;
-        this.driveSort();
+        this.driveSort().catch((error) => this.dropErrorIfDisposed(error));
       }, nextSortTime - now);
       return;
     }
@@ -1250,18 +1298,22 @@ export class SparkRenderer extends THREE.Mesh {
       await new Promise((resolve) => setTimeout(resolve, this.readPause));
     }
 
+    if (this.isDisposed) {
+      return;
+    }
+
     const current = this.current;
 
     this.sortedCenter.copy(current.viewOrigin);
     this.sortedDir.copy(current.viewDirection);
 
-    const { numSplats, maxSplats } = current;
-    const rows = Math.max(1, Math.ceil(maxSplats / 16384));
+    const { numSplats } = current;
+    const rows = Math.max(1, Math.ceil(numSplats / 16384));
     const orderingMaxSplats = rows * 16384;
     this.maxSplats = Math.max(this.maxSplats, orderingMaxSplats);
 
-    const ordering = new Uint32Array(this.maxSplats);
-    const readback = Readback.ensureBuffer(maxSplats, this.readback32);
+    const ordering = new Uint32Array(orderingMaxSplats);
+    const readback = Readback.ensureBuffer(orderingMaxSplats, this.readback32);
     this.readback32 = readback;
 
     await this.readbackDepth({
@@ -1275,6 +1327,9 @@ export class SparkRenderer extends THREE.Mesh {
       await new Promise((resolve) => setTimeout(resolve, this.sortPause));
     }
 
+    if (this.isDisposed) {
+      return;
+    }
     if (!this.sortWorker) {
       this.sortWorker = new SplatWorker();
     }
@@ -1286,6 +1341,10 @@ export class SparkRenderer extends THREE.Mesh {
 
     if (this.sortDelay > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.sortDelay));
+    }
+
+    if (this.isDisposed) {
+      return;
     }
 
     this.readback32 = result.readback;
@@ -1314,16 +1373,18 @@ export class SparkRenderer extends THREE.Mesh {
     } else {
       const renderer = this.renderer;
       if (!renderer.properties.has(this.orderingTexture)) {
-        this.orderingTexture.needsUpdate = true;
-      } else {
-        uploadU32DataTextureRows(
-          renderer,
-          this.orderingTexture,
-          4096,
-          rows,
-          result.ordering,
-        );
+        // The ordering texture hasn't been uploaded to the GPU yet.
+        // Initialize it but skip upload of stale data by setting dataReady false.
+        this.orderingTexture.source.dataReady = false;
+        renderer.initTexture(this.orderingTexture);
       }
+      uploadU32DataTextureRows(
+        renderer,
+        this.orderingTexture,
+        4096,
+        rows,
+        result.ordering,
+      );
     }
 
     // console.log(`Sorted (${this.minSortIntervalMs}) ${numSplats} splats in ${(performance.now() - now).toFixed(0)} ms`);
@@ -1337,7 +1398,7 @@ export class SparkRenderer extends THREE.Mesh {
     this.sorting = false;
     this.setDirty();
 
-    this.driveSort();
+    this.driveSort().catch((error) => this.dropErrorIfDisposed(error));
   }
 
   private ensureLodWorker() {
@@ -1374,7 +1435,8 @@ export class SparkRenderer extends THREE.Mesh {
 
     let pixelScaleLimit = 0.0;
     if (camera instanceof THREE.PerspectiveCamera) {
-      const tanYfov = Math.tan((0.5 * camera.fov * Math.PI) / 180);
+      // three.js leaves fov at its default on the WebXR camera
+      const tanYfov = 1.0 / camera.projectionMatrix.elements[5];
       pixelScaleLimit = (2.0 * tanYfov) / this.renderSize.y;
     } else if (camera instanceof THREE.OrthographicCamera) {
       // Effective visible size after zoom
@@ -1400,9 +1462,12 @@ export class SparkRenderer extends THREE.Mesh {
     }
 
     if (this.lastLod) {
+      if (this.lastLod.maxSplats !== maxSplats) {
+        this.lodDirty = true;
+      }
       if (
-        this.lastLod.pixelScaleLimit !== pixelScaleLimit ||
-        this.lastLod.maxSplats !== maxSplats
+        Math.abs(this.lastLod.pixelScaleLimit - pixelScaleLimit) >
+        1e-5 * pixelScaleLimit
       ) {
         this.lodDirty = true;
       }
@@ -1420,11 +1485,13 @@ export class SparkRenderer extends THREE.Mesh {
     const lodMeshes = !this.enableLod
       ? []
       : (visibleGenerators.filter((generator) => {
+          if (!(generator instanceof SplatMesh)) {
+            return false;
+          }
+          const lodSplats =
+            generator.packedSplats?.lodSplats ?? generator.extSplats?.lodSplats;
           return (
-            generator instanceof SplatMesh &&
-            (generator.packedSplats?.lodSplats ||
-              generator.extSplats?.lodSplats ||
-              generator.paged) &&
+            ((lodSplats && lodSplats.numSplats > 0) || generator.paged) &&
             generator.enableLod !== false
           );
         }) as SplatMesh[]);
@@ -1463,7 +1530,7 @@ export class SparkRenderer extends THREE.Mesh {
         const record = this.lodIds.get(splats);
         if (record) {
           record.lastTouched = now;
-        } else {
+        } else if (!this.lodInitFailed.has(splats)) {
           this.lodInitQueue.push(splats);
         }
       }
@@ -1479,6 +1546,8 @@ export class SparkRenderer extends THREE.Mesh {
           pixelScaleLimit,
           maxSplats,
         });
+      } catch (error) {
+        this.dropErrorIfDisposed(error);
       } finally {
         // driveLod() skips tryExclusive while this runs, so work it flagged
         // (lodDirty, lodInitQueue) would otherwise wait for an unrelated render.
@@ -1545,8 +1614,16 @@ export class SparkRenderer extends THREE.Mesh {
       while (lodInitQueue.length > 0) {
         const splats = lodInitQueue.shift();
         if (splats) {
-          await this.initLodTree(worker, splats);
-          this.lodDirty = true;
+          try {
+            await this.initLodTree(worker, splats);
+            this.lodDirty = true;
+          } catch (error) {
+            if (this.isDisposed) {
+              return;
+            }
+            this.lodInitFailed.add(splats);
+            console.error("initLodTree error", error);
+          }
         }
       }
     }

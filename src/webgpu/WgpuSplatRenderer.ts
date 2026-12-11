@@ -34,6 +34,11 @@ import { GpuSplatSource } from "./GpuSplatSource";
 import type { KernelModule } from "./KernelModule";
 import { KernelRegistry } from "./KernelRegistry";
 import {
+  MOTION_BLEND,
+  MOTION_FORMAT,
+  type MotionVectors,
+} from "./MotionVectors";
+import {
   SRGB_LAYER_BLEND,
   SRGB_LAYER_FORMAT,
   SrgbComposite,
@@ -53,6 +58,7 @@ import {
 } from "./generated/constants";
 import drawModule from "./generated/draw/splat_draw";
 import generateModule from "./generated/kernels/generate";
+import motionPrevModule from "./generated/kernels/motion_prev";
 import {
   createReadback,
   createStorage,
@@ -100,6 +106,8 @@ const {
   DRAW_FAINT,
   DRAW_SURFEL_MASS,
   DRAW_AA_BOX,
+  DRAW_ATHENEA,
+  DRAW_VOLUME,
   DRAW_LOD_INFLATE,
   DRAW_ORTHOGRAPHIC,
   DRAW_ENCODE_LINEAR,
@@ -160,6 +168,15 @@ export interface WgpuSplatMesh {
    * Ext accumulator and Gaussian splats only; ignored otherwise.
    */
   additive?: boolean;
+  /**
+   * The source as it was drawn in the previous frame, where a plugin moved
+   * its splats this frame (the skinning plugin's copy before posing), for
+   * the splats' motion (WgpuSplatRenderer.motion): same format and count.
+   * Read by this frame's generate and cleared.
+   */
+  motionPrevSource?: GPUBuffer | null;
+  /** The object's matrixWorld at the last frame drawn with motion. */
+  motionPrevMatrix?: THREE.Matrix4;
 }
 
 export interface WgpuSplatRendererOptions {
@@ -321,6 +338,23 @@ export interface WgpuSplatRendererOptions {
    */
   aaFilter?: "gaussian" | "box";
   /**
+   * How a splat's alpha and cut are drawn. "spark" (default): Spark's
+   * (blurAmount compensation, maxStdDev, minAlpha cut, LoD opacity past 1
+   * compensated too). "athenea": athenea's raster's (splat_shape.slang
+   * DRAW_ATHENEA): opacity <= 1 paid back to paid D + (1 - paid) / 255 and
+   * cut where it falls under 1/255, at most 3 sigma; past 1 the harder
+   * kernel at its own D, uncompensated, cut as athenea does. For streams
+   * drawn by both (the .athv player).
+   */
+  kernel?: "spark" | "athenea";
+  /**
+   * The splats are a medium (splat_shape.slang DRAW_VOLUME; the .athv
+   * player's volume streams): a splat's alpha is its extinction's peak
+   * times sqrt(2 pi) a unit of length, and a fragment's alpha 1 - exp(-tau
+   * g), tau the optical depth along the eye's ray. Default false.
+   */
+  volume?: boolean;
+  /**
    * SparkRenderer.enable2DGS: forces `surfels: "auto"`. Default false.
    */
   enable2DGS?: boolean;
@@ -386,6 +420,11 @@ export interface SplatPassTarget {
    * transmittance. Colours are written as sRGB (linear is ignored).
    */
   layer?: boolean;
+  /**
+   * The pass's last colour attachment is the renderer's MotionVectors
+   * layer (MOTION_FORMAT): the splats draw their motion into it (TAA).
+   */
+  motion?: boolean;
 }
 
 /** A draw pipeline replacing the default one, with its extra resources. */
@@ -493,6 +532,17 @@ export class WgpuSplatRenderer {
   private projected: GPUBuffer | null = null;
   private pipelines = new Map<string, ReflectedRenderPipeline>();
   private emptyBuffer: GPUBuffer;
+  /**
+   * Motion vectors for temporal anti-aliasing (MotionVectors): set, the
+   * splats draw their motion into its layer in passes that carry it
+   * (SplatPassTarget.motion; SparkWebGPU opens such a pass), and generate
+   * writes each slot's previous centre where splats move on their own.
+   */
+  motion: MotionVectors | null = null;
+  /** Each accumulator slot's previous centre (render space), objectMotion. */
+  private motionPrev: GPUBuffer | null = null;
+  /** motionPrev holds this frame's previous centres. */
+  private objectMotion = false;
   private dynoKernels: DynoKernels;
   private profiler: GpuProfiler | null = null;
   // The accumulator as the last generate wrote it: packed centers are
@@ -565,6 +615,8 @@ export class WgpuSplatRenderer {
       opacitySwitchPx: 0,
       sheetFade: 0,
       aaFilter: "gaussian",
+      kernel: "spark",
+      volume: false,
       enable2DGS: false,
       srgbBlend: false,
       hdr: false,
@@ -973,6 +1025,8 @@ export class WgpuSplatRenderer {
 
   private renderFrame(camera: THREE.Camera, target?: THREE.RenderTarget) {
     this.activeProfiler();
+    // Splats move on their own only on frames generate says so.
+    this.objectMotion = false;
     this.frameHeight = target
       ? target.height
       : (canvasContext(this.renderer)?.canvas?.height ?? 0);
@@ -1013,6 +1067,8 @@ export class WgpuSplatRenderer {
   ) {
     // Times generate and sort; the draw is inside three's pass.
     this.activeProfiler();
+    // Splats move on their own only on frames generate says so.
+    this.objectMotion = false;
     this.frameHeight = target.height;
     const total = this.meshes.reduce((n, m) => n + this.meshCount(m), 0);
     this.stats.frames += 1;
@@ -1026,7 +1082,8 @@ export class WgpuSplatRenderer {
     let projected: GPUBuffer | null = null;
     if (gpu) {
       this.generateAndSort(encoder, camera, total, cameraPos, cameraDir);
-      if (this.projects(total)) {
+      // The motion entries project in the vertex stage (no projector).
+      if (!target.motion && this.projects(total)) {
         // The draw params now, so the projector (submitted with the sort,
         // before the caller's pass) projects for this target.
         const drawParams = this.writeDrawParams(
@@ -1095,7 +1152,11 @@ export class WgpuSplatRenderer {
     const depthFormat = this.options.depthTest ? target.depthFormat : null;
     const pixel = this.plugins?.pixelKernels(this.device) ?? null;
     const module = pixel?.draw ?? drawModule;
-    const vertex = projected ? "splatVertexProjected" : "splatVertex";
+    const vertex = target.motion
+      ? "splatVertexMotion"
+      : projected
+        ? "splatVertexProjected"
+        : "splatVertex";
     const key = [
       module.name,
       vertex,
@@ -1106,6 +1167,7 @@ export class WgpuSplatRenderer {
       target.depthCompare,
       target.layer ? "layer" : "",
       ...(target.extraFormats ?? []),
+      target.motion ? "motion" : "",
     ].join("/");
     let rp = this.pipelines.get(key);
     if (!rp) {
@@ -1113,13 +1175,16 @@ export class WgpuSplatRenderer {
       if (target.layer) colorTarget.blend = SRGB_LAYER_BLEND;
       rp = createReflectedRenderPipeline(this.device, module, {
         vertex,
-        fragment: "splatFragment",
+        fragment: target.motion ? "splatFragmentMotion" : "splatFragment",
         targets: [
           colorTarget,
           ...(target.extraFormats ?? []).map((format) => ({
             format,
             writeMask: 0,
           })),
+          ...(target.motion
+            ? [{ format: MOTION_FORMAT, blend: MOTION_BLEND }]
+            : []),
         ],
         // The pass's depth attachment must match even when not testing.
         depthStencil: target.depthFormat
@@ -1141,6 +1206,7 @@ export class WgpuSplatRenderer {
       splats: this.accumulator as GPUBuffer,
       params: this.drawUniform,
       ...pixel?.buffers,
+      ...(target.motion ? this.motionBindings() : {}),
     });
     pass.setPipeline(rp.pipeline);
     groups.forEach((g, i) => pass.setBindGroup(i, g));
@@ -1151,6 +1217,20 @@ export class WgpuSplatRenderer {
     }
     this.stats.draws += 1;
     this.stats.drawn = gpu ? total : this.drawCount;
+  }
+
+  // The motion entries' bindings: MotionParams for this frame and the
+  // slots' previous centres (an empty buffer where nothing moves alone).
+  private motionBindings(): Record<string, GPUBuffer> {
+    const motion = this.motion as MotionVectors;
+    const object = this.objectMotion && !!this.motionPrev;
+    const data = motion.drawParams(drawModule, this.written.origin, object);
+    const uniform = motion.uniformBuffer(data.byteLength);
+    this.device.queue.writeBuffer(uniform, 0, data);
+    return {
+      motionParams: uniform,
+      motionPrev: object ? (this.motionPrev as GPUBuffer) : this.emptyBuffer,
+    };
   }
 
   // Runs the dyno updaters for this frame; the camera's world position and
@@ -1283,7 +1363,85 @@ export class WgpuSplatRenderer {
       });
       base += count;
     }
+    this.encodeMotionPrev(pass, origin);
     pass.end();
+  }
+
+  // With motion vectors: on a frame where splats move on their own (a
+  // plugin's pose, a mesh moved), each slot's previous centre into
+  // motionPrev (motion_prev.slang) for the draw's objectMotion.
+  private encodeMotionPrev(pass: GPUComputePassEncoder, origin: THREE.Vector3) {
+    const meshes = this.meshes;
+    if (!this.motion) {
+      for (const m of meshes) m.motionPrevSource = null;
+      return;
+    }
+    const moved = (m: WgpuSplatMesh) =>
+      !!m.motionPrevSource ||
+      (!!m.motionPrevMatrix &&
+        !m.motionPrevMatrix.equals(m.object.matrixWorld));
+    this.objectMotion = meshes.some(moved);
+    if (this.objectMotion) {
+      const bytes = Math.max(16, this.capacity * 16);
+      if (!this.motionPrev || this.motionPrev.size < bytes) {
+        this.motionPrev?.destroy();
+        this.motionPrev = createStorage(this.device, bytes, "motion prev");
+      }
+      const kernel = this.registry.get(motionPrevModule, "motionPrevMain");
+      const position = new THREE.Vector3();
+      const rotation = new THREE.Quaternion();
+      const scale = new THREE.Vector3();
+      let base = 0;
+      for (const mesh of meshes) {
+        const count = this.meshCount(mesh);
+        const { source } = mesh;
+        const worldSpace = !!mesh.dyno?.worldSpace;
+        (mesh.motionPrevMatrix ?? mesh.object.matrixWorld).decompose(
+          position,
+          rotation,
+          scale,
+        );
+        if (worldSpace) {
+          position.set(0, 0, 0);
+          rotation.identity();
+          scale.set(1, 1, 1);
+        }
+        const lod = mesh.lodIndices != null;
+        const flags =
+          (source.format === "ext" ? 1 : 0) |
+          (lod ? 4 : 0) |
+          (lod && mesh.lodFaded ? 65536 : 0);
+        kernel.dispatch(pass, {
+          grid: [Math.max(count, 1)],
+          buffers: {
+            src: mesh.motionPrevSource ?? source.src,
+            lodIndices: mesh.lodBuffer ?? this.emptyBuffer,
+            motionPrev: this.motionPrev,
+          },
+          uniforms: UniformWriter.for(motionPrevModule).setAll({
+            numSplats: count,
+            outBase: base,
+            flags,
+            srcCount: source.count,
+            rotate: [rotation.x, rotation.y, rotation.z, rotation.w],
+            translateScale: [
+              position.x,
+              position.y,
+              position.z,
+              (scale.x + scale.y + scale.z) / 3,
+            ],
+            encoding: source.encoding,
+            outOrigin: [origin.x, origin.y, origin.z, 0],
+          }).data,
+        });
+        base += count;
+      }
+    }
+    for (const m of meshes) {
+      m.motionPrevSource = null;
+      m.motionPrevMatrix ??= new THREE.Matrix4();
+      m.motionPrevMatrix.copy(m.object.matrixWorld);
+    }
   }
 
   // One mesh's generate dispatch: `count` splats into outSplats from `base`.
@@ -1661,6 +1819,30 @@ export class WgpuSplatRenderer {
     return p;
   }
 
+  // The quad draw with the motion layer as a second target (TAA).
+  private motionPipeline(
+    format: GPUTextureFormat,
+    depthFormat: GPUTextureFormat | null,
+    module: KernelModule = drawModule,
+  ) {
+    const key = `${format}/${depthFormat}/motion/${module.name}`;
+    let p = this.pipelines.get(key);
+    if (!p) {
+      const { colorTarget, depthStencil } = this.pipelineStates(
+        format,
+        depthFormat,
+      );
+      p = createReflectedRenderPipeline(this.device, module, {
+        vertex: "splatVertexMotion",
+        fragment: "splatFragmentMotion",
+        targets: [colorTarget, { format: MOTION_FORMAT, blend: MOTION_BLEND }],
+        depthStencil,
+      });
+      this.pipelines.set(key, p);
+    }
+    return p;
+  }
+
   private draw(
     encoder: GPUCommandEncoder,
     camera: THREE.Camera,
@@ -1737,11 +1919,18 @@ export class WgpuSplatRenderer {
       this.encodeTiles(encoder, target, depthTexture, layer, drawParams, false);
     }
     this.stats.rasterizer = "hardware";
+    // Motion vectors (TAA) into the motion layer: the plain quad draw only.
+    const withMotion =
+      !!this.motion && !variant && !layer && target.sampleCount === 1;
     const projected =
-      gpu && !variant && this.projects(gpuSorted as number)
+      gpu && !variant && !withMotion && this.projects(gpuSorted as number)
         ? this.encodeProject(encoder, gpuSorted as number, drawParams)
         : null;
-    const vertex = projected ? "splatVertexProjected" : "splatVertex";
+    const vertex = withMotion
+      ? "splatVertexMotion"
+      : projected
+        ? "splatVertexProjected"
+        : "splatVertex";
     this.stats.projected = projected !== null;
     if (additiveLayer) {
       this.drawAdditiveLayer(
@@ -1769,21 +1958,23 @@ export class WgpuSplatRenderer {
     const timestampWrites = this.timestampWrites("draw") ?? drawEnd;
     const rp =
       variant?.pipeline ??
-      (layer
-        ? this.pipeline(
-            SRGB_LAYER_FORMAT,
-            depthFormat,
-            true,
-            pixel?.draw,
-            vertex,
-          )
-        : this.pipeline(
-            target.format,
-            depthFormat,
-            false,
-            pixel?.draw,
-            vertex,
-          ));
+      (withMotion
+        ? this.motionPipeline(target.format, depthFormat, pixel?.draw)
+        : layer
+          ? this.pipeline(
+              SRGB_LAYER_FORMAT,
+              depthFormat,
+              true,
+              pixel?.draw,
+              vertex,
+            )
+          : this.pipeline(
+              target.format,
+              depthFormat,
+              false,
+              pixel?.draw,
+              vertex,
+            ));
     const groups = createBindGroups(this.device, rp, {
       ordering: gpu ? this.sorter.ordering : (this.ordering as GPUBuffer),
       ...(projected ? { projected } : {}),
@@ -1791,6 +1982,7 @@ export class WgpuSplatRenderer {
       params: this.drawUniform,
       ...pixel?.buffers,
       ...variant?.buffers,
+      ...(withMotion ? this.motionBindings() : {}),
     });
     const depthAttachment: GPURenderPassDepthStencilAttachment | undefined =
       depthView ? depthTestAttachment(depthView, depthFormat) : undefined;
@@ -1807,6 +1999,9 @@ export class WgpuSplatRenderer {
           colorAttachments: [
             { view: target.createView(), loadOp: "load", storeOp: "store" },
             ...(variant?.attachments ?? []),
+            ...(withMotion
+              ? [(this.motion as MotionVectors).attachment()]
+              : []),
           ],
           depthStencilAttachment: depthAttachment,
         });
@@ -2111,6 +2306,8 @@ export class WgpuSplatRenderer {
         (o.surfels !== "huang" ? DRAW_SURFEL_MASS : 0) |
         (o.faintSplats !== "drop" ? DRAW_FAINT : 0) |
         (o.aaFilter === "box" ? DRAW_AA_BOX : 0) |
+        (o.kernel === "athenea" ? DRAW_ATHENEA : 0) |
+        (o.volume ? DRAW_VOLUME : 0) |
         (o.lodInflate ? DRAW_LOD_INFLATE : 0) |
         (linear ? DRAW_ENCODE_LINEAR : 0) |
         (disk ? DRAW_DISK_CLIP : 0) |

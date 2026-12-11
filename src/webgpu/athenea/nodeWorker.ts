@@ -43,6 +43,8 @@ export interface CutterInit {
   runFetchers: number;
   /** The load marks (thread DC): the draw list's entries carry its marks. */
   loadMarks?: boolean;
+  /** Words a record (thread DD: 15 for a skinned pool; default NODE_RECORD_WORDS). */
+  recordWords?: number;
 }
 
 export interface CutPart {
@@ -414,7 +416,10 @@ export class NodeCutter {
     if (
       this.recent.length >= 4 &&
       alloc.capacity > most * 1.15 &&
-      (alloc.capacity - target) * NODE_RECORD_WORDS * 4 > 1 << 20
+      (alloc.capacity - target) *
+        (this.o.recordWords ?? NODE_RECORD_WORDS) *
+        4 >
+        1 << 20
     ) {
       const moves = alloc.shrink(target);
       if (moves) {
@@ -614,7 +619,7 @@ export class NodeCutter {
     const gen = this.gen;
     const alloc = this.alloc;
     const runs = this.runs;
-    const R = NODE_RECORD_WORDS * 4;
+    const R = (this.o.recordWords ?? NODE_RECORD_WORDS) * 4;
     const slots: number[] = [];
     const chunks: { rec: Uint8Array; slots: number[] }[] = [];
     const i0 = runs.stats.inflates;
@@ -741,7 +746,10 @@ export class NodeCutter {
       this.grow ||
       this.moves ||
       alloc.capacity <= n * 1.1 ||
-      (alloc.capacity - target) * NODE_RECORD_WORDS * 4 <= 1 << 20
+      (alloc.capacity - target) *
+        (this.o.recordWords ?? NODE_RECORD_WORDS) *
+        4 <=
+        1 << 20
     )
       return;
     const moves = alloc.shrink(target);

@@ -280,9 +280,54 @@ export class SparkWebGPU {
       });
       return;
     }
+    // Motion vectors (TAA): the splats draw into a pass of their own with
+    // the motion layer as a second target, single-sampled.
+    if (splats.motion && open.sampleCount === 1) {
+      this.drawWithMotion(camera, open, target);
+      return;
+    }
     splats.renderInPass(camera, open.pass, target);
     // three skips setting a pipeline or bind group it believes is still set.
     open.resetState();
+  }
+
+  // As drawSrgbBlended ends and resumes three's pass: the splats over its
+  // colour, tested against its depth, with their motion into the
+  // MotionVectors layer (WgpuSplatRenderer.motion), then three goes on.
+  private drawWithMotion(
+    camera: THREE.Camera,
+    open: OpenPass,
+    target: SplatPassTarget,
+  ) {
+    const splats = this.splats as WgpuSplatRenderer;
+    const motion = splats.motion as NonNullable<typeof splats.motion>;
+    const { descriptor, encoder, context: rc } = open;
+    const attachment = [
+      ...descriptor.colorAttachments,
+    ][0] as GPURenderPassColorAttachment;
+    open.end();
+    const depth = descriptor.depthStencilAttachment;
+    const pass = encoder.beginRenderPass({
+      label: "splats + motion",
+      colorAttachments: [
+        { view: attachment.view, loadOp: "load", storeOp: "store" },
+        motion.attachment(),
+      ],
+      depthStencilAttachment: depth
+        ? depthTestAttachment(depth.view, target.depthFormat)
+        : undefined,
+    });
+    const viewport = rc.viewport ? rc.viewportValue : null;
+    if (viewport) {
+      pass.setViewport(viewport.x, viewport.y, viewport.z, viewport.w, 0, 1);
+    }
+    splats.renderInPass(camera, pass, {
+      ...target,
+      extraFormats: undefined,
+      motion: true,
+    });
+    pass.end();
+    open.resume();
   }
 
   // Splats blend in sRGB space, as WebGL Spark blends them on the canvas and
@@ -636,6 +681,9 @@ export class SparkWebGPU {
     l.lodCleanupTimeoutMs = spark.lodCleanupTimeoutMs;
     l.lodRaycast = spark.lodRaycast;
     l.lodRaycastIntervalMs = spark.lodRaycastIntervalMs;
+    l.lodPrefetchSeconds = spark.lodPrefetchSeconds;
+    l.lodPrefetchMode = spark.lodPrefetchMode;
+    l.lodMeasureView = spark.lodMeasureView;
   }
 
   // Matches the WgpuSplatRenderer meshes to the scene's visible generators.

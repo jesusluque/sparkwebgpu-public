@@ -174,7 +174,42 @@ export interface ClipDesc {
   readonly isMask?: boolean;
   /** The input an identity hands back and channel switches restore from. */
   readonly passThrough?: boolean;
+  /**
+   * Every plane the input carries, not only the picture (aofx
+   * ClipDesc::wantsPlanes). FxGraph hands every plane over regardless.
+   */
+  readonly wantsPlanes?: boolean;
+  /**
+   * Frames other than the one rendered (aofx ClipDesc::temporal); set by
+   * alsoFrames. Ask for the previous frame rather than keep it: an effect's
+   * answer must be a function of the frame, not of what it was asked last.
+   */
+  readonly temporal?: boolean;
+  /**
+   * Which other frames, as offsets from the one rendered ([-1]: the frame
+   * before), handed over as InputPlanes at their own time (aofx
+   * ClipDesc::alsoFrames). Clamped as aofx clamps at a clip's ends: a host
+   * without that frame (the first after a reset) hands the current one,
+   * with the current time.
+   */
+  readonly alsoFrames?: readonly number[];
 }
+
+/** A clip's other frames: alsoFrames, temporal or not. */
+export function clipFrames(clip: ClipDesc): readonly number[] {
+  return clip.alsoFrames ?? (clip.temporal ? [-1] : []);
+}
+
+/**
+ * aofx's motion plane: in R and G, in the picture's pixels (y up), where
+ * the surface at a pixel was in the previous frame (previous = p + RG), as
+ * an EXR's "backward" layer.
+ */
+export const BACKWARD_PLANE: PlaneDesc = {
+  id: "Backward",
+  label: "Backward motion",
+  channels: ["U", "V"],
+};
 
 export interface PlaneDesc {
   readonly id: string;

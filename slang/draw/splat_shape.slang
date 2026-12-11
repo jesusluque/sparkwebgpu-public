@@ -64,6 +64,27 @@ static const uint DRAW_SURFEL_MASS = 2048u;
 // Surfels (DRAW_SURFEL_MASS): the disc's affine Gaussian J J^T box-filtered
 // the same way. The focus blur of depth of field stays Gaussian.
 static const uint DRAW_AA_BOX = 4096u;
+// ATHENEA'S KERNEL (renderer option kernel "athenea", the .athv player): a
+// splat's alpha and cut as athenea's raster draws them (frame.slang
+// paidOpacity / cutoffPower / falloffCutoff), so player and engine agree.
+// Opacity D <= 1: alpha = paid D + (1 - paid) / 255 where paid D >= 1/255
+// (paid the mip filter's sqrt(det / det')), else not drawn; cut where it
+// falls under 1/255, never past 3 sigma. D > 1: Spark's harder kernel at
+// its own D, no mip pay-back, cut at min(2 ln(255 A), (3 + 0.7 (D - 1))^2).
+static const uint DRAW_ATHENEA = 8192u;
+// A MEDIUM (renderer option volume, the .athv player's volume streams,
+// FORMAT.md §8f): a splat's stored alpha is its extinction's peak times
+// sqrt(2 pi), a unit of length of the splat's own space; the draw takes its
+// optical depth along the eye's ray through the centre, tau = that times
+// 1 / sqrt(d^T Sigma^-1 d) (d the ray's direction), and a fragment's alpha
+// is 1 - exp(-tau g), g the projected Gaussian -- the exact line integral of
+// a 3D Gaussian under the affine projection, as athenea's vol-raster draws a
+// medium (its 3.5-sigma truncation, 0.6% of the mass, left out). The mip
+// filter's widening pays tau back by sqrt(det / det'); cut where tau g falls
+// under 1/255, never past 3.5 sigma. tau is held under VOLUME_MAX_TAU (alpha
+// 0.9994), below the thin sheet's marks.
+static const uint DRAW_VOLUME = 16384u;
+static const float VOLUME_MAX_TAU = 7.4;
 static const float BOX_GAUSS_SIGMA = 2.0;
 
 // The accumulator's marks in a.w's high half (generate.slang's
@@ -181,11 +202,19 @@ float2 boxRotate(float2 uv, float2 rot) {
 
 // The axis sigmas and the first axis of a 2x2 covariance (xx, xy, yy).
 float2 covSigmas(float a, float b, float d, out float2 axis) {
+    // Without cancellation (Spark #486): the spread from the diagonal's
+    // difference rather than avg^2 - det, the smaller eigenvalue as det / e1,
+    // and the axis from whichever of its two forms adds like signs -- a long
+    // thin splat off axis kept its width and direction.
     const float avg = 0.5 * (a + d);
-    const float delta = sqrt(max(0.0, avg * avg - (a * d - b * b)));
+    const float half = 0.5 * (a - d);
+    const float delta = sqrt(half * half + b * b);
     const float e1 = avg + delta;
-    axis = (abs(b) > 1e-6 * max(e1, 1e-30)) ? normalize(float2(b, e1 - a)) : ((a >= d) ? float2(1.0, 0.0) : float2(0.0, 1.0));
-    return sqrt(max(float2(e1, avg - delta), float2(0.0)));
+    const float e2 = e1 > 0.0 ? max(0.0, (a * d - b * b) / e1) : 0.0;
+    const float2 v = half >= 0.0 ? float2(delta + half, b) : float2(b, delta - half);
+    const float len2 = dot(v, v);
+    axis = len2 > 0.0 ? v * rsqrt(len2) : float2(1.0, 0.0);
+    return sqrt(max(float2(e1, e2), float2(0.0)));
 }
 
 // A hash of a splat index in [0, 1) (athc_measure's faint_hash).
@@ -755,7 +784,7 @@ bool projectSplat(uint splatIndex, out SplatShape s) {
     if (hasFlag(DRAW_EXT)) {
         uint4 a = splats[2u * splatIndex];
         float alpha = unpackSplatExtCenterAlpha(a).w;
-        if (alpha == 0.0 || alpha < params.minAlpha) {
+        if (alpha == 0.0 || (alpha < params.minAlpha && !hasFlag(DRAW_VOLUME))) {
             return false;
         }
         uint4 b = splats[2u * splatIndex + 1u];
@@ -799,7 +828,8 @@ bool projectSplat(uint splatIndex, out SplatShape s) {
     rgba.rgb = max(rgba.rgb, float3(0.0));
 
     float adjustedStdDev = params.maxStdDev;
-    if (rgba.a > 1.0) {
+    const bool volume = hasFlag(DRAW_VOLUME);
+    if (rgba.a > 1.0 && !volume) {
         // LOD opacity: stretch 1..2 to 1..5.
         rgba.a = min(rgba.a * 4.0 - 3.0, 5.0);
         if (hasFlag(DRAW_LOD_INFLATE)) {
@@ -893,7 +923,51 @@ bool projectSplat(uint splatIndex, out SplatShape s) {
     // minAlpha of a Gaussian's mass (falloff 1). athc_measure faint: the
     // pawn's glass head at 192 px, relMSE 0.41 -> 0.009.
     const float faintTarget = FAINT_ALPHA * params.minAlpha;
-    if (sheet) {
+    const bool athenea = (hasFlag(DRAW_ATHENEA) || volume) && !sheet;
+    if (volume) {
+        // tau along the eye's ray: the stored sigma sqrt(2 pi) over
+        // sqrt(d^T Sigma^-1 d), Sigma^-1 by the adjugate.
+        const float3 dir = normalize(viewCenter);
+        const float3x3 c = cov3D;
+        const float i00 = c[1][1] * c[2][2] - c[1][2] * c[2][1];
+        const float i01 = c[0][2] * c[2][1] - c[0][1] * c[2][2];
+        const float i02 = c[0][1] * c[1][2] - c[0][2] * c[1][1];
+        const float i11 = c[0][0] * c[2][2] - c[0][2] * c[2][0];
+        const float i12 = c[0][2] * c[1][0] - c[0][0] * c[1][2];
+        const float i22 = c[0][0] * c[1][1] - c[0][1] * c[1][0];
+        const float det3 = c[0][0] * i00 + c[0][1] * i01 + c[0][2] * i02;
+        const float quad = (i00 * dir.x * dir.x + i11 * dir.y * dir.y + i22 * dir.z * dir.z +
+                            2.0 * (i01 * dir.x * dir.y + i02 * dir.x * dir.z + i12 * dir.y * dir.z)) /
+                           max(det3, 1.0e-30);
+        if (!(quad > 0.0)) {
+            return false;
+        }
+        const float paid = sqrt(max(0.0, detOrig / det));
+        const float tau = min(rgba.a * paid / sqrt(quad), VOLUME_MAX_TAU);
+        if (!(tau >= 1.0 / 255.0)) {
+            return false;
+        }
+        rgba.a = tau;
+        adjustedStdDev = sqrt(min(2.0 * log(max(255.0 * tau, 1.0001)), 12.25));
+        s.adjustedStdDev = adjustedStdDev;
+    } else if (athenea) {
+        float cutoff;
+        if (rgba.a > 1.0) {
+            const float count = exp((rgba.a * rgba.a - 1.0) * 0.36787944);
+            const float r = 3.0 + 0.7 * (min(rgba.a, 5.0) - 1.0);
+            cutoff = min(2.0 * log(255.0 * count), r * r);
+        } else {
+            const float paid = sqrt(max(0.0, detOrig / det));
+            const float spread = paid * rgba.a;
+            if (!(spread >= 1.0 / 255.0)) {
+                return false;
+            }
+            rgba.a = spread + (1.0 - paid) * (1.0 / 255.0);
+            cutoff = min(2.0 * log(max(255.0 * rgba.a, 1.0001)), 9.0);
+        }
+        adjustedStdDev = sqrt(cutoff);
+        s.adjustedStdDev = adjustedStdDev;
+    } else if (sheet) {
         // A thin sheet: floored after the compensation (SHEET_ALPHA), never
         // faint.
         const float spread = sqrt(max(0.0, sqr(0.5 * (a0 - d0)) + b * b));
@@ -928,11 +1002,15 @@ bool projectSplat(uint splatIndex, out SplatShape s) {
     }
     s.rgba.a = rgba.a;
 
+    // The eigenvectors without cancellation (Spark #486, splatVertex.glsl).
     float eigenAvg = 0.5 * (a + d);
-    float eigenDelta = sqrt(max(0.0, eigenAvg * eigenAvg - det));
+    float halfDiagDiff = 0.5 * (a - d);
+    float eigenDelta = sqrt(sqr(halfDiagDiff) + sqr(b));
     float eigen1 = eigenAvg + eigenDelta;
-    float eigen2 = eigenAvg - eigenDelta;
-    float2 eigenVec1 = (abs(b) > 0.001) ? normalize(float2(b, eigen1 - a)) : ((a >= d) ? float2(1.0, 0.0) : float2(0.0, 1.0));
+    float eigen2 = max(0.0, det / eigen1);
+    float2 eigenVec1Unnorm = (halfDiagDiff >= 0.0) ? float2(eigenDelta + halfDiagDiff, b) : float2(b, eigenDelta - halfDiagDiff);
+    float eigenVec1Len2 = dot(eigenVec1Unnorm, eigenVec1Unnorm);
+    float2 eigenVec1 = (eigenVec1Len2 > 0.0) ? eigenVec1Unnorm * rsqrt(eigenVec1Len2) : float2(1.0, 0.0);
     float2 eigenVec2 = float2(eigenVec1.y, -eigenVec1.x);
     float scale1 = min(params.maxPixelRadius, adjustedStdDev * sqrt(eigen1));
     float scale2 = min(params.maxPixelRadius, adjustedStdDev * sqrt(eigen2));
@@ -946,7 +1024,7 @@ bool projectSplat(uint splatIndex, out SplatShape s) {
     float f = params.falloff;
     float floorAlpha = (1.0 - f) * rgba.a;
     const float cutAt = cutAlpha(sheet, s.sheetCut);
-    if (rgba.a <= 1.0 && f > 0.0 && floorAlpha < cutAt && adjustedStdDev * sqrt(eigen1) <= params.maxPixelRadius) {
+    if (!athenea && rgba.a <= 1.0 && f > 0.0 && floorAlpha < cutAt && adjustedStdDev * sqrt(eigen1) <= params.maxPixelRadius) {
         float cut = sqrt(max(0.0, 2.0 * log(f * rgba.a / (cutAt - floorAlpha))));
         if (cut < adjustedStdDev) {
             scale1 *= cut / adjustedStdDev;
@@ -1023,6 +1101,9 @@ bool projectBoxed(inout SplatShape s, uint splatIndex, float a, float b, float d
 // The fragment alpha of a splat of alpha `a` at squared splat-space radius
 // z2 (inside adjustedStdDev^2): Gaussian falloff, or LOD opacity above 1.
 float splatAlpha(float a, float z2) {
+    if (hasFlag(DRAW_VOLUME)) {
+        return 1.0 - exp(-a * exp(-0.5 * z2));
+    }
     if (a <= 1.0) {
         return lerp(a, a * exp(-0.5 * z2), params.falloff);
     }

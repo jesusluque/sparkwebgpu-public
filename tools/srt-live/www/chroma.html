@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chroma exactness</title>
+<style>
+  body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 16px; background: #111; color: #ddd; }
+  pre { white-space: pre-wrap; font-size: 11px; }
+</style>
+</head>
+<body>
+<h1 style="font-size:16px">Chroma exactness (4:2:0 full range, and 4:4:4)</h1>
+<p id="state">running…</p>
+<pre id="out"></pre>
+<script type="module">
+// Decodes the full-range 4:2:0 1080p IDR and a 4:4:4 (RExt) one, and uploads
+// every plane as VideoFrame.copyTo gives it (with its layout), so the Mac can
+// compare luma and chroma byte for byte with ffmpeg's planes.
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += `${s}\n`; };
+const report = { when: new Date().toISOString(), ua: navigator.userAgent, runs: [] };
+const tests = [
+  { name: "full", codecs: ["hvc1.1.6.L120.B0"] },
+  { name: "444", codecs: ["hvc1.4.10.L120.B0", "hvc1.4.10.L120.90", "hev1.4.10.L120.B0", "hvc1.4.16.L120.B0"] },
+];
+for (const t of tests) {
+  const data = new Uint8Array(await (await fetch(`hevc/r1920x1080-${t.name}.hevc`)).arrayBuffer());
+  const run = { name: t.name, tried: [] };
+  for (const codec of t.codecs) {
+    const config = { codec, codedWidth: 1920, codedHeight: 1080, hardwareAcceleration: "prefer-hardware" };
+    let supported;
+    try { supported = (await VideoDecoder.isConfigSupported(config)).supported; } catch (e) { supported = String(e); }
+    try {
+      const frame = await Promise.race([
+        new Promise((resolve, reject) => {
+          const d = new VideoDecoder({ output: resolve, error: reject });
+          d.configure(config);
+          d.decode(new EncodedVideoChunk({ type: "key", timestamp: 0, data }));
+          d.flush().catch(reject);
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
+      ]);
+      run.codec = codec;
+      run.format = frame.format;
+      run.colorSpace = frame.colorSpace && { fullRange: frame.colorSpace.fullRange, matrix: frame.colorSpace.matrix };
+      const buf = new Uint8Array(frame.allocationSize());
+      run.layout = await frame.copyTo(buf);
+      frame.close();
+      await fetch(`/upload/r1920x1080-${t.name}.iphone.raw`, { method: "POST", body: buf });
+      log(`${t.name}: ${codec} -> ${run.format}, layout ${JSON.stringify(run.layout)} uploaded`);
+      run.tried.push({ codec, supported, ok: true });
+      break;
+    } catch (e) {
+      run.tried.push({ codec, supported, error: String(e) });
+      log(`${t.name}: ${codec} (isConfigSupported ${supported}) failed: ${e}`);
+    }
+  }
+  report.runs.push(run);
+}
+await fetch("/report", { method: "POST", body: JSON.stringify(report) });
+document.getElementById("state").textContent = "done; results sent to the Mac.";
+</script>
+</body>
+</html>

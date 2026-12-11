@@ -38,6 +38,13 @@ export {
   type WgpuCubeMapOptions,
 } from "./WgpuCubeMap";
 export { UniformWriter } from "./uniforms";
+export {
+  MotionVectors,
+  MOTION_BLEND,
+  MOTION_FORMAT,
+  type MotionBackdrop,
+  type MotionOptions,
+} from "./MotionVectors";
 export * as fx from "./fx";
 export * as plugins from "./plugins";
 export {
@@ -126,7 +133,12 @@ export {
   type CompactPathOptions,
   CompactRelitPath,
   WordDictionary,
+  compactSkinRows,
+  decodeSkin,
+  decodeZonal,
   encodeCompact,
+  encodeSkin,
+  encodeZonal,
 } from "./athenea/compact";
 export {
   type CompactBandOptions,

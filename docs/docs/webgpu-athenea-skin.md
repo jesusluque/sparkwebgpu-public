@@ -6,7 +6,7 @@ gaussian's frame), posed every frame on the GPU by athenea's own skinner and
 relit by athenea's relighting (plan-athenea.md, phase 5).
 
 ```js
-import { atheneaSkinPlugin, atheneaRelightPlugin, readAthcSkeleton, plugins } from "@sparkjsdev/spark/webgpu";
+import { atheneaSkinPlugin, atheneaRelightPlugin, readAthcSkeleton, plugins } from "sparkwebgpu/webgpu";
 
 const url = "sparrow.athc";
 const skeleton = await readAthcSkeleton({ url });           // the ATSK blob (athc-v3.md)
@@ -60,7 +60,7 @@ file (`athc_skin.rs` `SkinClip::to_atcl`) is one clip, lossless, its
 transforms joint-major with each float's bits XORed with the previous
 sample's in four byte planes, so gzip finds the joints that hold still (about
 15 KB a frame of 609 joints, against 39 KB raw). A page fetches a clip when
-it plays it (`fetchAthcClip`, `decodeAthcClip` in `@sparkjsdev/spark/webgpu`)
+it plays it (`fetchAthcClip`, `decodeAthcClip` in `sparkwebgpu/webgpu`)
 and pushes it onto the skeleton's `clips` before `skin.set({ clip })`. The
 report gives each clip's length, its seam (how far its last pose is from its
 first: zero for the loops) and how far it carries the bird.

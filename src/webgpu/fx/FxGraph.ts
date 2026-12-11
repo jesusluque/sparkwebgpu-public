@@ -16,6 +16,7 @@ import {
   type FxBuffer,
   type ParamValues,
   type Rect,
+  clipFrames,
   intersectRect,
   isEmptyRect,
   passThroughClip,
@@ -30,6 +31,13 @@ export interface FxSource {
   /** Its whole region; the picture's own rectangle when left out. */
   readonly rod?: Rect;
   readonly values?: ReadonlyMap<string, readonly number[]>;
+  /** Planes beside the picture, by id ("Backward": the renderer's motion). */
+  readonly planes?: ReadonlyMap<string, FxBuffer>;
+  /**
+   * The same source at other frames, by offset from this one (-1: the frame
+   * before), for clips whose alsoFrames ask (FxChain keeps the last one).
+   */
+  readonly frames?: ReadonlyMap<number, FxSource>;
 }
 
 export interface FxNode {
@@ -57,6 +65,8 @@ export interface FxContext {
   scaleY?: number;
   projectWidth?: number;
   projectHeight?: number;
+  /** The host's temporal reset count (RenderRequest.resetEpoch). */
+  resetEpoch?: number;
 }
 
 export interface Rendered {
@@ -89,6 +99,7 @@ export class FxGraph {
     scaleY: 1,
     projectWidth: 0,
     projectHeight: 0,
+    resetEpoch: 0,
   };
 
   /**
@@ -185,6 +196,7 @@ export class FxGraph {
       return {
         ...NOTHING(rod),
         picture: node.picture,
+        planes: node.planes ?? new Map(),
         values: node.values ?? new Map(),
       };
     }
@@ -202,6 +214,8 @@ export class FxGraph {
     const request = new RenderRequest(this.gpu, area);
     Object.assign(request, {
       time: this.ctx.time,
+      playheadTime: this.ctx.time,
+      resetEpoch: this.ctx.resetEpoch,
       scaleX: this.ctx.scaleX,
       scaleY: this.ctx.scaleY,
       projectWidth: this.ctx.projectWidth,
@@ -237,6 +251,23 @@ export class FxGraph {
       for (const [id, buffer] of got.planes) {
         request.inputs.push({ ...plane, plane: id, buffer });
         read.push(buffer);
+      }
+      // Other frames (alsoFrames): a source's own, kept by its host; any
+      // other input (no frame but this one is rendered here) and a frame
+      // the host lacks are clamped to this one, as aofx clamps at a clip's
+      // ends. Never consumed: the host keeps them.
+      for (const offset of clipFrames(clip)) {
+        const asked = this.ctx.time + offset;
+        const other = isSource(input) ? input.frames?.get(offset) : undefined;
+        const at = other
+          ? { picture: other.picture, planes: other.planes ?? new Map() }
+          : { picture: got.picture, planes: got.planes };
+        const time = other ? asked : this.ctx.time;
+        const mark = other ? {} : { asked };
+        request.inputs.push({ ...plane, buffer: at.picture, time, ...mark });
+        for (const [id, buffer] of at.planes) {
+          request.inputs.push({ ...plane, plane: id, buffer, time, ...mark });
+        }
       }
     });
     const upstream = passed as Rendered | null;

@@ -131,6 +131,28 @@ export interface WgpuLodOptions {
   lodRaycast?: number;
   /** Minimum time between raycast traversals. @default 500 */
   lodRaycastIntervalMs?: number;
+  /**
+   * Prefetch along the camera's motion: while the view moves, a second
+   * traversal from the pose it will have this many seconds ahead (its
+   * velocity and angular velocity, smoothed, extrapolated) asks for the
+   * chunks that pose needs, after the current view's own, so a turn finds
+   * them resident instead of drawing coarse and refining. Its cut is not
+   * drawn. 0: off. @default 0.4
+   */
+  lodPrefetchSeconds?: number;
+  /**
+   * "ahead": a second traversal from the pose ahead asks for its chunks;
+   * "lead": the traversal itself looks from where the view will be when its
+   * cut lands (its own time plus lodPrefetchSeconds). Measured on a 21 M
+   * capture turning at 60 degrees a second (WebGPU, M5 Pro): chunks of the
+   * view not resident 12.0 % without, 7.4 % ahead, 7.9 % lead. @default "ahead"
+   */
+  lodPrefetchMode?: "lead" | "ahead";
+  /**
+   * Tests: after each traversal a second one from the true view counts its
+   * chunks not resident (stats.viewChunks, viewMissing). @default false
+   */
+  lodMeasureView?: boolean;
   /** Called when LoD state changed and a new frame should be rendered. */
   onDirty?: () => void;
   /**
@@ -277,6 +299,12 @@ export class WgpuLod {
     occluded: 0,
     /** The tau the last update used (lodErrorTau over the auto scale). */
     tau: 0,
+    /** lodPrefetchSeconds: the ahead traversal's time and the chunks it added. */
+    prefetchMs: 0,
+    prefetchChunks: 0,
+    /** Chunks the view's cut asked for at the last traversal, and those not resident. */
+    viewChunks: 0,
+    viewMissing: 0,
   };
   /** lodErrorTauAuto's controller. */
   readonly tauController = new LodTauController();
@@ -317,6 +345,20 @@ export class WgpuLod {
   private lastRaycastTime = Number.NEGATIVE_INFINITY;
   /** lodBackCull's narrowest node, in the limit's angle units (-1: off). */
   private backCullMin = -1;
+  /**
+   * lodPrefetchSeconds: the view at the last traversal and its smoothed
+   * velocity (units a second) and angular velocity (radians a second, world
+   * axis times rate).
+   */
+  /** The traversal's time, smoothed (ms): how far "lead" looks ahead. */
+  private traverseEma = 0;
+  private motion?: {
+    t: number;
+    pos: THREE.Vector3;
+    quat: THREE.Quaternion;
+    vel: THREE.Vector3;
+    omega: THREE.Vector3;
+  };
 
   constructor(
     readonly renderer: WgpuSplatRenderer,
@@ -343,6 +385,9 @@ export class WgpuLod {
       enableLodFetching: true,
       lodCleanupTimeoutMs: 3000,
       lodRaycastIntervalMs: 500,
+      lodPrefetchSeconds: 0.4,
+      lodPrefetchMode: "ahead",
+      lodMeasureView: false,
       lodFadeMs: 0,
       ...options,
     };
@@ -587,7 +632,9 @@ export class WgpuLod {
 
     let pixelScaleLimit = 0;
     if (camera instanceof THREE.PerspectiveCamera) {
-      const tanYfov = Math.tan((0.5 * camera.fov * Math.PI) / 180);
+      // From the projection, as Spark does (#488): it holds the zoom and any
+      // projection set by hand, which camera.fov does not.
+      const tanYfov = 1.0 / camera.projectionMatrix.elements[5];
       pixelScaleLimit = (2.0 * tanYfov) / size.y;
     } else if (camera instanceof THREE.OrthographicCamera) {
       const viewHeight = (camera.top - camera.bottom) / camera.zoom;
@@ -937,6 +984,67 @@ export class WgpuLod {
     }
   }
 
+  // lodPrefetchSeconds: the view's smoothed motion updated, and the pose it
+  // will have lodPrefetchSeconds ahead; undefined when off or still.
+  private predictView(
+    pos: THREE.Vector3,
+    quat: THREE.Quaternion,
+    ahead: number,
+  ) {
+    const now = performance.now() / 1000;
+    const last = this.motion;
+    // A stop: traversals run only while the view changes, so a gap well
+    // past the traversal's own time.
+    const stopped = 0.5 + (2 * this.traverseEma) / 1000;
+    if (!last || now - last.t > stopped || now - last.t <= 0) {
+      // First view, or a stop.
+      this.motion = {
+        t: now,
+        pos: pos.clone(),
+        quat: quat.clone(),
+        vel: new THREE.Vector3(),
+        omega: new THREE.Vector3(),
+      };
+      return undefined;
+    }
+    const dt = now - last.t;
+    const vel = pos.clone().sub(last.pos).divideScalar(dt);
+    // World rotation from the last view to this one, as axis x angle.
+    const dq = quat.clone().multiply(last.quat.clone().invert());
+    if (dq.w < 0) dq.set(-dq.x, -dq.y, -dq.z, -dq.w);
+    const sinHalf = Math.hypot(dq.x, dq.y, dq.z);
+    const angle = 2 * Math.atan2(sinHalf, dq.w);
+    const omega =
+      sinHalf > 1e-9
+        ? new THREE.Vector3(dq.x, dq.y, dq.z).multiplyScalar(
+            angle / sinHalf / dt,
+          )
+        : new THREE.Vector3();
+    // Smoothed over about 0.15 s.
+    const k = 1 - Math.exp(-dt / 0.15);
+    last.vel.lerp(vel, k);
+    last.omega.lerp(omega, k);
+    last.t = now;
+    last.pos.copy(pos);
+    last.quat.copy(quat);
+    if (!(ahead > 0)) return undefined;
+    const rate = last.omega.length();
+    const speed = last.vel.length();
+    // Still enough: under a degree a second and a hundredth of a unit.
+    if (rate < 0.0175 && speed < 0.01) return undefined;
+    const turn =
+      rate > 0
+        ? new THREE.Quaternion().setFromAxisAngle(
+            last.omega.clone().divideScalar(rate),
+            Math.min(rate * ahead, Math.PI / 2),
+          )
+        : new THREE.Quaternion();
+    return {
+      pos: pos.clone().addScaledVector(last.vel, ahead),
+      quat: turn.multiply(quat.clone()),
+    };
+  }
+
   private async traverse(
     worker: SplatWorker,
     lodMeshes: WgpuLodMesh[],
@@ -948,9 +1056,21 @@ export class WgpuLod {
   ) {
     const o = this.options;
     this.lastErrorLimit = errorLimit;
-    const cameraToWorld = new THREE.Matrix4().compose(
+    // lodPrefetchSeconds, "lead": the cut taken from where the view will be
+    // when it lands (the traversal's own time) and its pages arrive (the
+    // option's seconds); "ahead": a second traversal from that pose.
+    const lead = o.lodPrefetchMode === "lead";
+    // (Off, the motion is still tracked: predictView returns undefined.)
+    const predicted = this.predictView(
       viewPos,
       viewQuat,
+      o.lodPrefetchSeconds > 0
+        ? o.lodPrefetchSeconds + (lead ? this.traverseEma / 1000 : 0)
+        : 0,
+    );
+    const cameraToWorld = new THREE.Matrix4().compose(
+      lead && predicted ? predicted.pos : viewPos,
+      lead && predicted ? predicted.quat : viewQuat,
       new THREE.Vector3(1, 1, 1),
     );
     const byId = new Map<string, WgpuLodMesh>();
@@ -994,6 +1114,7 @@ export class WgpuLod {
     this.stats.culled = culledCount ?? 0;
     this.stats.occluded = occludedCount ?? 0;
     this.stats.traverseMs = performance.now() - t0;
+    this.traverseEma = this.traverseEma * 0.7 + this.stats.traverseMs * 0.3;
     this.stats.traversals += 1;
     this.lastPixelLimit = pixelLimit;
 
@@ -1016,7 +1137,100 @@ export class WgpuLod {
     this.stats.lodSplats = total;
 
     const pager = this.pager;
+    // The view's own chunks are asked for first, then the pose ahead's.
     if (pager) this.fetchPages(pager, lodMeshes, chunks, viewPos);
+    if (
+      pager &&
+      predicted &&
+      !lead &&
+      o.enableLodFetching &&
+      !(pager instanceof WgpuBandPager)
+    ) {
+      // The pose ahead: its chunks after the view's own (its cut not drawn).
+      const ahead = new THREE.Matrix4().compose(
+        predicted.pos,
+        predicted.quat,
+        new THREE.Vector3(1, 1, 1),
+      );
+      const aheadInstances: Record<string, LodInstance> = {};
+      for (const [id, inst] of Object.entries(instances)) {
+        const m = byId.get(id);
+        if (!m) continue;
+        aheadInstances[id] = {
+          ...inst,
+          viewToObjectCols: m.object.matrixWorld
+            .clone()
+            .invert()
+            .multiply(ahead).elements,
+        };
+      }
+      const t1 = performance.now();
+      const result = await worker.call("traverseLodTrees", {
+        maxSplats,
+        pixelScaleLimit,
+        lastPixelLimit: pixelLimit,
+        instances: aheadInstances,
+        traverseMode: o.lodTraverseMode,
+        errorLimit: errorLimit > 0 ? errorLimit : undefined,
+        backCullMin: this.backCullMin >= 0 ? this.backCullMin : undefined,
+        occlusionCull: o.lodOcclusionCull,
+        errorSizeK: o.lodErrorSizeK > 0 ? o.lodErrorSizeK : undefined,
+      });
+      this.stats.prefetchMs = performance.now() - t1;
+      const seen = new Set(chunks.map(([l, c]) => l * 0x100000 + c));
+      let extra = 0;
+      for (const [l, c] of result.chunks as [number, number][]) {
+        if (seen.has(l * 0x100000 + c)) continue;
+        seen.add(l * 0x100000 + c);
+        chunks.push([l, c]);
+        extra += 1;
+      }
+      this.stats.prefetchChunks = extra;
+      if (extra > 0 && this.pager === pager) {
+        this.fetchPages(pager, lodMeshes, chunks, viewPos);
+      }
+    } else {
+      this.stats.prefetchChunks = 0;
+    }
+    if (o.lodMeasureView && pager && !(pager instanceof WgpuBandPager)) {
+      // Tests only: the true view's cut (not drawn), and how many of its
+      // chunks are not resident now.
+      const trueInstances: Record<string, LodInstance> = {};
+      const here = new THREE.Matrix4().compose(
+        viewPos,
+        viewQuat,
+        new THREE.Vector3(1, 1, 1),
+      );
+      for (const [id, inst] of Object.entries(instances)) {
+        const m = byId.get(id);
+        if (!m) continue;
+        trueInstances[id] = {
+          ...inst,
+          viewToObjectCols: m.object.matrixWorld.clone().invert().multiply(here)
+            .elements,
+        };
+      }
+      const r = await worker.call("traverseLodTrees", {
+        maxSplats,
+        pixelScaleLimit,
+        lastPixelLimit: pixelLimit,
+        instances: trueInstances,
+        traverseMode: o.lodTraverseMode,
+        errorLimit: errorLimit > 0 ? errorLimit : undefined,
+        backCullMin: this.backCullMin >= 0 ? this.backCullMin : undefined,
+        occlusionCull: o.lodOcclusionCull,
+        errorSizeK: o.lodErrorSizeK > 0 ? o.lodErrorSizeK : undefined,
+      });
+      let missing = 0;
+      const list = r.chunks as [number, number][];
+      for (const [l, c] of list) {
+        const splats = this.lodIdToSplats.get(l);
+        if (splats instanceof PagedSplats && !pager.getSplatsChunk(splats, c))
+          missing += 1;
+      }
+      this.stats.viewChunks = list.length;
+      this.stats.viewMissing = missing;
+    }
     await this.raycastTraverse(
       worker,
       instances,

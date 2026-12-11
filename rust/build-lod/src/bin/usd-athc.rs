@@ -702,6 +702,29 @@ fn prim_mask(
     ))
 }
 
+/// ATCL clips (thread DD): a file (`.atcl`, `.atcl.gz`) or a directory of them.
+fn read_atcl_clips(path: &str, joints: usize) -> Result<Vec<SkinClip>> {
+    let p = std::path::Path::new(path);
+    let files: Vec<std::path::PathBuf> = if p.is_dir() {
+        let mut v: Vec<_> = std::fs::read_dir(p)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.to_string_lossy().contains(".atcl")).collect();
+        v.sort();
+        v
+    } else {
+        vec![p.to_path_buf()]
+    };
+    let mut out = Vec::new();
+    for f in files {
+        let bytes = std::fs::read(&f)?;
+        let raw = if f.to_string_lossy().ends_with(".gz") { spark_lib::athc_v3::gunzip(&bytes)? } else { bytes };
+        let (clip, j) = SkinClip::from_atcl(&raw).with_context(|| format!("{}", f.display()))?;
+        if j != joints {
+            bail!("{}: {j} joints, the skeleton has {joints}", f.display());
+        }
+        out.push(clip);
+    }
+    Ok(out)
+}
+
 fn args_all<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     args.windows(2)
         .filter(|w| w[0] == flag)
@@ -1208,6 +1231,19 @@ fn no_cone(args: &[String], closed: Option<bool>) -> bool {
 }
 
 /// `--tree`: athenea's merge tree to a `.athc` (see the module).
+/// A cloud's refractive index (thread DF): athenea's constant
+/// `athenea:splat:ior` (0: none) as it is; without one, 1.5 for a cloud with
+/// transmission (UsdPreviewSurface's default), else 0.
+fn cloud_ior(prim: &Prim, constants: &Json) -> f32 {
+    if let Some(v) = constants.get("ior").and_then(|v| v.as_f64()) {
+        return v as f32;
+    }
+    match prim.get("athenea:splat:transmission") {
+        Some(Value::FloatVec(t)) if t.iter().any(|&x| x > 0.0) => 1.5,
+        _ => 0.0,
+    }
+}
+
 fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     for f in ["--add", "--cell", "--target", "--thin", "--drop-backs", "--box", "--light-layer", "--only-prim", "--exclude-prim"] {
@@ -1287,6 +1323,37 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
         None => (file_parent, file_cost),
     };
     let leaves = has_kids.iter().filter(|&&h| !h).count();
+    // `--skin-report` (thread DD): the gaussians whose skin names a joint
+    // past the skeleton or a weight outside [0, 1], leaves and merges (file
+    // order), then stop.
+    if flag("--skin-report") {
+        let (ji, jw) = (prim.joint_indices()?, prim.joint_weights()?);
+        let joints = prim.joints().len() as i32;
+        let k = ji.len().checked_div(total).unwrap_or(0);
+        let (mut bad_leaf, mut bad_merge, mut joint_out, mut weight_out) = (0usize, 0usize, 0usize, 0usize);
+        let mut examples = Vec::new();
+        for g in 0..total {
+            let (js, ws) = (&ji[k * g..k * g + k], &jw[k * g..k * g + k]);
+            let jb = js.iter().any(|&j| j < 0 || j >= joints);
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            let wb = ws.iter().any(|&w| !(w >= 0.0 && w <= 1.0));
+            if !(jb || wb) {
+                continue;
+            }
+            joint_out += jb as usize;
+            weight_out += wb as usize;
+            if has_kids[g] { bad_merge += 1 } else { bad_leaf += 1 }
+            if examples.len() < 12 {
+                examples.push(json!({ "index": g, "merge": has_kids[g], "joints": js, "weights": ws, "weightSum": ws.iter().sum::<f32>() }));
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "gaussians": total, "leaves": leaves, "skeletonJoints": joints, "influences": k,
+            "bad": bad_leaf + bad_merge, "badLeaves": bad_leaf, "badMerges": bad_merge,
+            "jointOutOfRange": joint_out, "weightOutOfRange": weight_out, "examples": examples,
+        }))?);
+        return Ok(());
+    }
     let tree = MergeTree::from_parts(leaves, &parent, &cost)?;
     let fps = time_codes_per_second(data.as_ref());
     let rig = {
@@ -1296,6 +1363,7 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
         prim.skeleton(arg(args, "--clip").unwrap_or("default"), fps, k, if has_gradients { k - 1 } else { 0 })?
     };
     let constants = prim.constants();
+    let refractive = cloud_ior(&prim, &constants);
     let up = up_axis(data.as_ref());
     let mut streams = prim.streams()?;
     // athenea:splat:closed as a per-gaussian int[] (the file's order).
@@ -1540,7 +1608,32 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
         });
         let double_sided = if marks.is_some() && !flag("--closed") { flag("--double-sided") } else { no_cone(args, prim.closed()) };
         let marks = if flag("--closed") { None } else { marks };
-        let bounds = athenea_tree_errors(&packed.block, &tree.parent, tree.leaves, &tree.cost, &weights, double_sided, marks.as_deref());
+        let mut bounds = athenea_tree_errors(&packed.block, &tree.parent, tree.leaves, &tree.cost, &weights, double_sided, marks.as_deref());
+        // A skinned tree (thread DD): the spheres widened to hold every
+        // sampled pose of its clips (its own and `--pose-clips`' ATCL), and
+        // no back-face cones (a bind pose's facing says nothing posed).
+        let mut widening = json!(null);
+        if let Some(r) = rig.as_ref().filter(|_| !flag("--no-pose-widen")) {
+            let joints = r.joints.len();
+            let mut clips = r.clips.clone();
+            for path in args_all(args, "--pose-clips") {
+                clips.extend(read_atcl_clips(path, joints)?);
+            }
+            let step: usize = arg(args, "--pose-step").map(|v| v.parse()).transpose().context("--pose-step")?.unwrap_or(1);
+            let poses = spark_lib::athc_skin::clip_poses(&clips, joints, step);
+            let b = &packed.block;
+            let stride = (r.influences + r.gradient_words) as usize;
+            let centres: Vec<[f32; 3]> = (0..b.n).map(|i| spark_lib::athc_lod_cut::centre_of(b, i)).collect();
+            let own: Vec<f32> = (0..b.n).map(|i| spark_lib::athc_lod_cut::own_radius(spark_lib::athc_lod_cut::scales_of(b, i))).collect();
+            let mut rho: Vec<f32> = bounds.iter().map(|x| x.rho).collect();
+            let rep = spark_lib::athc_skin::widen_for_poses(&centres, &own, &tree.parent, &mut rho, &b.skin, r.influences as usize, stride, &r.geom_bind, &poses, joints)?;
+            for (x, v) in bounds.iter_mut().zip(rho) {
+                x.rho = v;
+                x.cull = false;
+            }
+            eprintln!("pose widening over {} clips: {}", clips.len(), serde_json::to_string(&rep)?);
+            widening = json!({ "clips": clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), "report": rep });
+        }
         let page_box = if flag("--page-box-own") { PageBox::Own } else { PageBox::Parents };
         // `--split-roots N:i` (thread CS): only the i-th of N runs of the
         // tree's roots (whole subtrees, balanced by roots and nodes), so a forest whose
@@ -1709,7 +1802,29 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
         // relit path's planes as a fourth tier (athc_compact, thread CN),
         // the transfer through that joint CPCA basis (athenea's q97 basis
         // is local only: never publish a file made with it).
-        let compact = match arg(args, "--compact-basis") {
+        let mut compact = match arg(args, "--compact-basis") {
+            // A zonal transfer (thread DD, a skinned cloud's): no basis.
+            None if flag("--compact-zonal") => {
+                let co = spark_lib::athc_compact::CompactOptions {
+                    centroids: arg(args, "--compact-centroids").map(|v| v.parse()).transpose().context("--compact-centroids")?.unwrap_or(4096),
+                    skin: rig.as_ref().map(|r| (r.influences as usize, (r.influences + r.gradient_words) as usize)),
+                    // `--zonal-scale s0,s1,s2`: one set for the pieces of an asset
+                    // (`--split-roots` parts; a pool takes one).
+                    zonal_scale: arg(args, "--zonal-scale")
+                        .map(|v| -> Result<[f32; 3]> {
+                            let x: Vec<f32> = v.split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>().context("--zonal-scale")?;
+                            if x.len() != 3 || x.iter().any(|&s| s.is_nan() || s <= 0.0) {
+                                bail!("--zonal-scale s0,s1,s2 (each > 0)");
+                            }
+                            Ok([x[0], x[1], x[2]])
+                        })
+                        .transpose()?,
+                    ..Default::default()
+                };
+                let c = spark_lib::athc_compact::build_compact_zonal(&file.chunks, packed.linear, &co)?;
+                eprintln!("compact tier (zonal): {}", serde_json::to_string(&c.stats)?);
+                Some(c)
+            }
             Some(json_path) => {
                 let bin_path = json_path.strip_suffix(".json").map(|p| format!("{p}.bin")).unwrap_or_else(|| format!("{json_path}.bin"));
                 let basis = spark_lib::athc_compact::JointBasis::parse(&std::fs::read_to_string(json_path)?, &std::fs::read(&bin_path)?)?;
@@ -1757,6 +1872,10 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
             }
             None => None,
         };
+        // The cloud's refractive index into the file's constants (thread DF).
+        if let Some(c) = compact.as_mut() {
+            c.ior = refractive;
+        }
         let (bytes, _) = match &compact {
             Some(c) => spark_lib::athc_v3::write_v3_paged_compact(&file, &paged.rows, compression, &encoding, cpca.as_ref(), rig.as_ref(), c)?,
             None => write_v3_paged(&file, &paged.rows, compression, &encoding, cpca.as_ref(), rig.as_ref())?,
@@ -1776,6 +1895,8 @@ fn tree_main(args: &[String], tree_path: &str, paths: &[String]) -> Result<()> {
             "pageBox": format!("{:?}", page_box),
             "herTable": cmp,
             "compact": compact.as_ref().map(|c| &c.stats),
+            "ior": refractive,
+            "poseWidening": widening,
             "seconds": t.elapsed().as_secs_f32(),
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1893,6 +2014,9 @@ fn main() -> Result<()> {
         "--compact-levels",
         "--compact-asset",
         "--split-roots",
+        "--pose-clips",
+        "--zonal-scale",
+        "--pose-step",
         "--split-page-nodes",
         "--synthetic-fanout",
     ];

@@ -13,6 +13,7 @@
 // npx biome format --write test/fixtures/athc/compact_pool.golden.json).
 
 import { readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
@@ -55,7 +56,7 @@ vi.mock("spark-rs", async () => {
 // biome-ignore lint/suspicious/noExplicitAny: the WASM bindings
 const wasm = (await import("spark-rs")) as unknown as Record<string, any>;
 
-const DIR = new URL("../fixtures/athc/", import.meta.url).pathname;
+const DIR = fileURLToPath(new URL("../fixtures/athc/", import.meta.url));
 const GOLDEN = `${DIR}compact_pool.golden.json`;
 
 const g = globalThis as { GPUBufferUsage?: Record<string, number> };
